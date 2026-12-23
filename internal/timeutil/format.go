@@ -16,3 +16,12 @@ func FormatMinutes(minutes int) string {
 	}
 	return fmt.Sprintf("%dh %dm", hours, mins)
 }
+
+// FormatHoursMinutes formats a duration in minutes as "H:MM" without wrapping
+// at 24 hours. Negative values are rendered as their absolute duration.
+func FormatHoursMinutes(minutes int) string {
+	if minutes < 0 {
+		minutes = -minutes
+	}
+	return fmt.Sprintf("%d:%02d", minutes/60, minutes%60)
+}

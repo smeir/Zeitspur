@@ -322,15 +322,7 @@ func (s *Server) updateBlockStatus(ctx context.Context, date, idStr, started, en
 
 func (s *Server) handleWeek(w http.ResponseWriter, r *http.Request) {
 	now := s.clk.Now().In(s.location())
-	date := now
-	if d := r.URL.Query().Get("date"); d != "" {
-		// Parse in the configured location so a bare date like 2026-06-08
-		// is not shifted to the previous day in zones west of UTC.
-		if parsed, err := time.ParseInLocation("2006-01-02", d, s.location()); err == nil {
-			date = parsed
-		}
-	}
-	start, end := weekBounds(date)
+	start, end := weekBounds(dateFromQuery(r, now))
 
 	startStr := start.Format("2006-01-02")
 	endStr := end.Format("2006-01-02")
@@ -621,6 +613,17 @@ func isoWeek(t time.Time) int {
 	return week
 }
 
+// dateFromQuery returns the ?date= parameter, or now when it is missing or
+// invalid. The result is noon in now's location: midnight does not exist on
+// some daylight-saving days and would resolve to the previous day.
+func dateFromQuery(r *http.Request, now time.Time) time.Time {
+	date, err := time.Parse("2006-01-02", r.URL.Query().Get("date"))
+	if err != nil {
+		return now
+	}
+	return time.Date(date.Year(), date.Month(), date.Day(), 12, 0, 0, 0, now.Location())
+}
+
 // weekBounds returns the Monday and Sunday (both at midnight, in now's
 // location) of the ISO week containing now.
 func weekBounds(now time.Time) (start, end time.Time) {
@@ -685,12 +688,7 @@ func (s *Server) handleCopilot(w http.ResponseWriter, r *http.Request) {
 
 	period := periodFromQuery(r.URL.Query().Get("period"))
 
-	date := now
-	if d := r.URL.Query().Get("date"); d != "" {
-		if parsed, err := time.ParseInLocation("2006-01-02", d, loc); err == nil {
-			date = parsed
-		}
-	}
+	date := dateFromQuery(r, now)
 
 	var (
 		start, end, prev, next time.Time
@@ -1057,83 +1055,6 @@ func (s *Server) nextFetchAt() time.Time {
 	}
 	now := s.clk.Now()
 	return now.Add(interval)
-}
-
-func (s *Server) handleMonth(w http.ResponseWriter, r *http.Request) {
-	date := s.clk.Now().In(s.location())
-	if d := r.URL.Query().Get("date"); d != "" {
-		// Parse in the configured location so a bare date is not shifted
-		// to the previous day in zones west of UTC.
-		if parsed, err := time.ParseInLocation("2006-01-02", d, s.location()); err == nil {
-			date = parsed
-		}
-	}
-	monthStart := time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, s.location())
-	monthEnd := monthStart.AddDate(0, 1, -1)
-	now := s.clk.Now().In(s.location())
-
-	startStr := monthStart.Format("2006-01-02")
-	endStr := monthEnd.Format("2006-01-02")
-
-	tsvc := timeline.NewService(s.db)
-	days, err := tsvc.Range(r.Context(), startStr, endStr)
-	if err != nil {
-		slog.Error("month timeline range failed", "error", err, "start", startStr, "end", endStr)
-	}
-	dayMap := make(map[string]*timeline.DaySummary)
-	maxWork := 1
-	for _, d := range days {
-		dayMap[d.Date] = d
-		if d.WorkedMinutes > maxWork {
-			maxWork = d.WorkedMinutes
-		}
-	}
-
-	type cell struct {
-		Empty         bool
-		Date          string
-		DayNum        int
-		WorkedMinutes int
-		HasWork       bool
-		BarWidth      int
-		Booked        bool
-	}
-
-	var cells []cell
-	// pad leading cells
-	firstWeekday := int(monthStart.Weekday())
-	for i := 0; i < firstWeekday; i++ {
-		cells = append(cells, cell{Empty: true})
-	}
-	for d := monthStart; !d.After(monthEnd); d = d.AddDate(0, 0, 1) {
-		dateStr := d.Format("2006-01-02")
-		sum := dayMap[dateStr]
-		worked := 0
-		booked := false
-		if sum != nil {
-			worked = sum.WorkedMinutes
-			booked = sum.Booked
-		}
-		cells = append(cells, cell{
-			Empty:         false,
-			Date:          dateStr,
-			DayNum:        d.Day(),
-			WorkedMinutes: worked,
-			HasWork:       worked > 0,
-			BarWidth:      (worked * 100) / maxWork,
-			Booked:        booked,
-		})
-	}
-
-	s.renderLayout(w, r, "month", map[string]any{
-		"Title":          "PageMonth",
-		"Nav":            "month",
-		"Month":          monthStart,
-		"PrevMonth":      monthStart.AddDate(0, -1, 0),
-		"NextMonth":      monthStart.AddDate(0, 1, 0),
-		"IsCurrentMonth": now.Year() == monthStart.Year() && now.Month() == monthStart.Month(),
-		"Cells":          cells,
-	}, http.StatusOK)
 }
 
 func (s *Server) handleBooking(w http.ResponseWriter, r *http.Request) {

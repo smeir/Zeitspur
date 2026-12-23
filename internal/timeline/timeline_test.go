@@ -146,10 +146,17 @@ func TestService_RangeSortedByDate(t *testing.T) {
 	defer db.Close()
 
 	base := time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC)
-	// Insert days out of order.
+	// Insert days out of order with multiple blocks per day. Range must still
+	// return each day once, even when it also has a booking-status row.
 	for _, offset := range []int{4, 0, 2, 1, 3} {
 		day := base.AddDate(0, 0, offset)
 		insertBlock(t, db, day.Format("2006-01-02"), day.Add(9*time.Hour), day.Add(10*time.Hour), "detected", "active")
+		insertBlock(t, db, day.Format("2006-01-02"), day.Add(11*time.Hour), day.Add(12*time.Hour), "manual", "active")
+	}
+	if _, err := db.ExecContext(context.Background(), `
+		INSERT INTO day_status (work_date, booked, updated_at) VALUES (?, 1, ?)
+	`, base.Format("2006-01-02"), base.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert day status: %v", err)
 	}
 
 	svc := NewService(db)

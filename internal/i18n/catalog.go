@@ -110,8 +110,24 @@ func NewCatalog() Catalog {
 			"No":           "nein",
 
 			// Month view
-			"Previous": "Zurück",
-			"Next":     "Weiter",
+			"Previous":           "Zurück",
+			"Next":               "Weiter",
+			"MonthOverview":      "Monatsübersicht",
+			"MonthSubtitle":      "Arbeitszeit pro Tag und Kalenderwoche",
+			"MonthBookedDays":    "{{.Booked}} von {{.Total}} Arbeitstagen gebucht",
+			"MonthOnly":          "Nur {{.Month}}",
+			"MonthWorkdays":      "{{.Count}} Arbeitstage",
+			"PreviousMonth":      "Vorheriger Monat",
+			"NextMonth":          "Nächster Monat",
+			"CurrentMonth":       "Aktueller Monat",
+			"CalendarWeek":       "KW",
+			"MonthWeekTotal":     "Woche Σ",
+			"MonthIncludes":      "inkl. {{.Month}}",
+			"MonthNeighbor":      "Nachbarmonat",
+			"MonthCalendarLabel": "Monatskalender mit Kalenderwochen und Arbeitszeiten",
+			"MonthTotalsHint":    "Wochensumme = Montag bis Sonntag, inklusive Randtage. Alle Zeiten in h:mm.",
+			"MonthNoWork":        "Keine Arbeitszeit",
+			"MonthOnlyHint":      "Die Monatssumme zählt nur die Tage des angezeigten Monats.",
 
 			// Booking view
 			"BookingDay":              "Buchungstag",
@@ -342,8 +358,24 @@ func NewCatalog() Catalog {
 			"No":           "no",
 
 			// Month view
-			"Previous": "Previous",
-			"Next":     "Next",
+			"Previous":           "Previous",
+			"Next":               "Next",
+			"MonthOverview":      "Monthly overview",
+			"MonthSubtitle":      "Work time per day and calendar week",
+			"MonthBookedDays":    "{{.Booked}} of {{.Total}} workdays booked",
+			"MonthOnly":          "{{.Month}} only",
+			"MonthWorkdays":      "{{.Count}} workdays",
+			"PreviousMonth":      "Previous month",
+			"NextMonth":          "Next month",
+			"CurrentMonth":       "Current month",
+			"CalendarWeek":       "Wk",
+			"MonthWeekTotal":     "Week Σ",
+			"MonthIncludes":      "incl. {{.Month}}",
+			"MonthNeighbor":      "Neighboring month",
+			"MonthCalendarLabel": "Monthly calendar with ISO weeks and work times",
+			"MonthTotalsHint":    "Weekly totals run Monday to Sunday, including neighboring months. All times in h:mm.",
+			"MonthNoWork":        "No work time",
+			"MonthOnlyHint":      "The monthly total counts only days in the displayed month.",
 
 			// Booking view
 			"BookingDay":              "Booking Day",

@@ -327,7 +327,15 @@ CSRF protection applies to every non-GET/HEAD request:
 
 The web UI never exposes the database directly; all access goes through the domain repositories.
 
-The Week and Month views accept an optional `date` query parameter (`YYYY-MM-DD`) so users can navigate to past or future periods. Without it, the current period is shown. The Week view additionally offers a jump-to-current-week link when the displayed week is not the ongoing one.
+The Week and Month views accept an optional `date` query parameter (`YYYY-MM-DD`) in the configured timezone. Without a valid date, the current period is shown. Both views offer a link back to the current period.
+
+The Month view (`web/month.go`, `web/templates/month.html`) loads daily summaries for complete Monday-to-Sunday weeks, including neighboring-month days:
+
+- ISO week numbers link to the Week view. Accessible labels include the ISO week-year.
+- Neighboring-month days appear gray. All day cells link to the Day view and show dates and durations, without bars or booking markers.
+- Weekly totals include all seven days. The month total and workday/booking counts exclude neighboring months. A workday has positive worked minutes, independent of the Today-chart weekdays.
+- Times use `H:MM` without wrapping at 24 hours. Today is highlighted in the configured timezone.
+- Calendar-day arithmetic preserves dates across DST changes. Container queries keep the grid compact on phones and beside the sidebar.
 
 ## Persistence Model
 
@@ -513,6 +521,7 @@ Unit tests cover:
 - `internal/config/config_test.go` for configuration loading and validation.
 - `internal/i18n/catalog_test.go` for translation keys.
 - `web/server_test.go` for CSRF, booking, and localization.
+- `web/month_test.go` for complete calendar weeks, month/week total boundaries, ISO week-years, localization, and timezone/DST handling.
 
 ## Build And Test
 

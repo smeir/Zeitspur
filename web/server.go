@@ -326,12 +326,19 @@ func templateFuncs(catalog i18n.Catalog, locale i18n.Locale) template.FuncMap {
 		"weekday": func(t time.Time) string {
 			return i18n.WeekdayName(t, locale)
 		},
+		"weekdayShort": func(t time.Time) string {
+			return i18n.WeekdayShort(t, locale)
+		},
+		"monthShort": func(t time.Time) string {
+			return i18n.MonthShort(t, locale)
+		},
 		"month": func(t time.Time) string {
 			return i18n.MonthName(t, locale)
 		},
 		"formatMinutes": func(minutes int) string {
 			return timeutil.FormatMinutes(minutes)
 		},
+		"formatHoursMinutes": timeutil.FormatHoursMinutes,
 		"yesNo": func(v bool) string {
 			if v {
 				return catalog.T(locale, "Yes")

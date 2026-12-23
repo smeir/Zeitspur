@@ -1,28 +1,59 @@
 {{ define "content" }}
-<div class="card">
-  <div class="card-head">
-    <h2>{{ monthYear .Month }}</h2>
-    <div class="period-nav">
-      <a class="period-nav-arrow" href="/month?date={{ .PrevMonth.Format "2006-01-02" }}" aria-label="{{ T "Previous" }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></a>
-      {{ if not .IsCurrentMonth }}<a class="period-nav-label" href="/month">{{ monthYear .Month }}</a>{{ else }}<span class="period-nav-label">{{ monthYear .Month }}</span>{{ end }}
-      <a class="period-nav-arrow" href="/month?date={{ .NextMonth.Format "2006-01-02" }}" aria-label="{{ T "Next" }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></a>
+<div class="month-page-head">
+  <div>
+    <h1>{{ T "MonthOverview" }}</h1>
+    <p>{{ T "MonthSubtitle" }}</p>
+  </div>
+  <span class="month-booking-count">{{ Tf "MonthBookedDays" (dict "Booked" .Calendar.BookedDays "Total" .Calendar.Workdays) }}</span>
+</div>
+<section class="card month-card" aria-labelledby="month-title">
+  <div class="month-toolbar">
+    <div class="month-picker">
+      <a class="period-nav-arrow" href="/month?date={{ .PrevMonth.Format "2006-01-02" }}" aria-label="{{ T "PreviousMonth" }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></a>
+      <h2 id="month-title">{{ monthYear .Month }}</h2>
+      <a class="period-nav-arrow" href="/month?date={{ .NextMonth.Format "2006-01-02" }}" aria-label="{{ T "NextMonth" }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg></a>
+      {{ if not .IsCurrentMonth }}<a class="btn btn-ghost btn-sm month-current-link" href="/month">{{ T "CurrentMonth" }}</a>{{ end }}
+    </div>
+    <div class="month-total" title="{{ T "MonthOnlyHint" }}">
+      <div class="month-total-label">{{ Tf "MonthOnly" (dict "Month" (month .Month)) }}</div>
+      <strong>{{ formatHoursMinutes .Calendar.TotalMinutes }}</strong><span class="month-unit">h</span>
+      <span class="month-workday-count">{{ Tf "MonthWorkdays" (dict "Count" .Calendar.Workdays) }}</span>
     </div>
   </div>
-  <div class="calendar">
-    {{ range .Cells }}
-      {{ if .Empty }}
-        <div class="day empty"></div>
-      {{ else }}
-        <a href="/day/{{ .Date }}" class="day" style="text-decoration:none;color:inherit;">
-          <div class="date">{{ .DayNum }}</div>
-          {{ if .HasWork }}
-            <div class="bar" style="width: {{ .BarWidth }}%;"></div>
-            <div class="minutes">{{ formatMinutes .WorkedMinutes }}</div>
+  <div class="month-calendar-wrap">
+    <table class="month-calendar" aria-label="{{ T "MonthCalendarLabel" }}" aria-describedby="month-totals-hint">
+      <colgroup><col class="month-week-col"><col span="7"><col class="month-sum-col"></colgroup>
+      <thead>
+        <tr>
+          <th scope="col" class="month-week-heading">{{ T "CalendarWeek" }}</th>
+          {{ range (index .Calendar.Weeks 0).Days }}<th scope="col" class="month-weekday" title="{{ weekday .Date }}">{{ weekdayShort .Date }}</th>{{ end }}
+          <th scope="col" class="month-sum-heading">{{ T "MonthWeekTotal" }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ range .Calendar.Weeks }}
+        <tr>
+          <th scope="row"><a class="month-week-link" href="/week?date={{ .Start.Format "2006-01-02" }}" aria-label="{{ Tf "ISOWeekShort" (dict "Week" .ISOWeek) }} · {{ .ISOYear }}">{{ printf "%02d" .ISOWeek }}</a></th>
+          {{ range .Days }}
+          <td>
+            <a class="month-day{{ if .Weekend }} month-day-weekend{{ end }}{{ if .OutsideMonth }} month-day-outside{{ end }}{{ if .Today }} month-day-today{{ end }}" href="/day/{{ .Date.Format "2006-01-02" }}" aria-label="{{ dateLong .Date }} · {{ if .WorkedMinutes }}{{ formatHoursMinutes .WorkedMinutes }} h{{ else }}{{ T "MonthNoWork" }}{{ end }}"{{ if .Today }} aria-current="date"{{ end }}>
+              <span class="month-date-line"><span class="month-day-number">{{ .Date.Format "02" }}</span>{{ if .OutsideMonth }}<span class="month-day-month">{{ monthShort .Date }}</span>{{ end }}</span>
+              <span class="month-day-time{{ if not .WorkedMinutes }} month-no-work{{ end }}">{{ if .WorkedMinutes }}{{ formatHoursMinutes .WorkedMinutes }}<span class="month-unit">h</span>{{ else }}–{{ end }}</span>
+            </a>
+          </td>
           {{ end }}
-          {{ if .Booked }}<span class="booked">B</span>{{ end }}
-          </a>
-          {{ end }}
-          {{ end }}
+          <td class="month-week-total">
+            <strong>{{ if .WorkedMinutes }}{{ formatHoursMinutes .WorkedMinutes }}<span class="month-unit">h</span>{{ else }}–{{ end }}</strong>
+            {{ if not .NeighborMonth.IsZero }}<span class="month-edge-note">{{ Tf "MonthIncludes" (dict "Month" (monthShort .NeighborMonth)) }}</span>{{ end }}
+          </td>
+        </tr>
+        {{ end }}
+      </tbody>
+    </table>
   </div>
-</div>
+  <div class="month-calendar-legend">
+    <span class="month-legend-item"><span class="month-legend-swatch" aria-hidden="true"></span>{{ T "MonthNeighbor" }}</span>
+    <span id="month-totals-hint">{{ T "MonthTotalsHint" }}</span>
+  </div>
+</section>
 {{ end }}

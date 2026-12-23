@@ -46,7 +46,8 @@ func (s *Service) Day(ctx context.Context, date string) (*DaySummary, error) {
 	return list[0], nil
 }
 
-// Range returns summaries for a date range inclusive.
+// Range returns one summary per recorded day in the inclusive date range,
+// sorted by date. Days without work blocks or booking status are omitted.
 func (s *Service) Range(ctx context.Context, start, end string) ([]*DaySummary, error) {
 	return s.summarize(ctx, start, end)
 }
