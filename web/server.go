@@ -13,7 +13,9 @@ import (
 	"html/template"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,6 +82,7 @@ func NewServer(db *sql.DB, cfg config.Config, paths config.Paths, provider activ
 	}
 
 	r := chi.NewRouter()
+	r.Use(s.hostMiddleware)
 	r.Use(s.csrfMiddleware)
 	r.Get("/static/*", s.handleStatic)
 
@@ -157,6 +160,36 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	http.FileServer(http.FS(assets)).ServeHTTP(w, r)
 }
 
+// hostMiddleware rejects requests for foreign host names while the server
+// listens on a loopback address. It stops DNS rebinding: a website whose name
+// resolves to 127.0.0.1 is same-origin for the browser, so it could read all
+// pages and pass the CSRF check. A server bound to another address was exposed
+// on purpose and is reachable under names unknown here, so it is not checked.
+func (s *Server) hostMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLoopbackHost(s.ListenAddress()) && !isLoopbackHost(r.Host) {
+			slog.Warn("request for foreign host rejected", "host", r.Host)
+			http.Error(w, "invalid host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isLoopbackHost reports whether a host with optional port names this machine.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // csrfMiddleware sets a CSRF token cookie and makes it available in the request context.
 func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,10 +232,6 @@ func csrfToken(r *http.Request) string {
 	return v
 }
 
-func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data map[string]any, status int) {
-	s.renderBlock(w, r, name, "content", data, status)
-}
-
 func (s *Server) renderBlock(w http.ResponseWriter, r *http.Request, name, block string, data map[string]any, status int) {
 	locale := s.locale()
 	data["CSRFToken"] = csrfToken(r)
@@ -221,6 +250,7 @@ func (s *Server) renderBlock(w http.ResponseWriter, r *http.Request, name, block
 		http.Error(w, "template render failed", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	// A write error means the client went away; there is no one to report to.
 	_, _ = buf.WriteTo(w)
@@ -248,6 +278,7 @@ func (s *Server) renderLayout(w http.ResponseWriter, r *http.Request, name strin
 		http.Error(w, "layout render failed", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	// A write error means the client went away; there is no one to report to.
 	_, _ = buf.WriteTo(w)

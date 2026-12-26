@@ -21,6 +21,9 @@ type Engine struct {
 
 	lastState    ActivityState
 	lastActiveAt time.Time
+	// activeSince is the time of the event that started the current active
+	// period. A back-dated idle event must not precede it.
+	activeSince time.Time
 
 	// sleepEvents delivers true shortly before the system suspends and false
 	// right after it resumes (see logind.go's sleepWatcher). Run sets it up
@@ -49,15 +52,17 @@ func NewEngine(db *sql.DB, provider ActivityProvider, clk clock.Clock, idleThres
 	return e
 }
 
-// restoreState loads the most recent event so the engine avoids inserting
-// redundant active events after a restart.
+// restoreState loads the most recent state event so the engine avoids inserting
+// redundant active events after a restart. Provider errors carry no state and
+// are skipped, so a block left open before a failure is still closed.
 func (e *Engine) restoreState(ctx context.Context) {
 	var typ, ts string
 	row := e.db.QueryRowContext(ctx, `
 		SELECT event_type, occurred_at FROM activity_events
+		WHERE event_type != ?
 		ORDER BY occurred_at DESC, id DESC
 		LIMIT 1
-	`)
+	`, string(EventProviderError))
 	if err := row.Scan(&typ, &ts); err != nil {
 		return
 	}
@@ -69,6 +74,7 @@ func (e *Engine) restoreState(ctx context.Context) {
 	case EventActive, EventUnlocked, EventResume:
 		e.lastState = ActivityActive
 		e.lastActiveAt = occurredAt
+		e.activeSince = occurredAt
 
 		// Recover the last known active time from work_blocks.
 		// If the engine crashed without writing a suspend event, the reconciler
@@ -112,6 +118,9 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	var lastErr error
 	poll := func() {
+		// A shutdown must not abort a poll halfway: that would record a false
+		// provider error or skip a rebuild. The provider bounds its own calls.
+		ctx := context.WithoutCancel(ctx)
 		if err := e.Process(ctx); err != nil {
 			// Record only the first error of a failure streak to avoid one
 			// event per poll while the provider stays unavailable.
@@ -169,15 +178,12 @@ func (e *Engine) tick(ctx context.Context) error {
 	// Check for unexpected large gaps in polling (e.g. system suspend/hibernate)
 	// while we were active. We do this before processing the current state so
 	// we don't miss the gap if we wake up directly into a locked or idle state.
-	if e.lastState == ActivityActive && !e.lastActiveAt.IsZero() {
-		gap := now.Sub(e.lastActiveAt)
-		if gap > e.idleThreshold+2*e.pollInterval {
-			if err := e.insertEventAt(ctx, EventSuspend, e.lastActiveAt, nil); err != nil {
-				return err
-			}
-			e.lastState = ActivitySuspended
-			e.reconcileCurrentDay(ctx, e.lastActiveAt)
+	if e.missedPolls(now) {
+		if err := e.insertEventAt(ctx, EventSuspend, e.lastActiveAt, nil); err != nil {
+			return err
 		}
+		e.lastState = ActivitySuspended
+		e.reconcileCurrentDay(ctx, e.lastActiveAt)
 	}
 
 	switch state {
@@ -191,10 +197,11 @@ func (e *Engine) tick(ctx context.Context) error {
 			case ActivitySuspended:
 				eventType = EventResume
 			}
-			if err := e.insertEvent(ctx, eventType, nil); err != nil {
+			if err := e.insertEventAt(ctx, eventType, now, nil); err != nil {
 				return err
 			}
 			e.lastState = ActivityActive
+			e.activeSince = now
 		}
 		// Reconcile on every tick while active so the open block is visible
 		// even when no state change occurs.
@@ -202,8 +209,14 @@ func (e *Engine) tick(ctx context.Context) error {
 	case ActivityIdle:
 		if e.lastState == ActivityActive || e.lastState == ActivityUnknown {
 			// The provider already enforces idleThreshold. If it returns ActivityIdle,
-			// the user has been idle for exactly idleThreshold.
+			// the user has been idle for exactly idleThreshold. The last input
+			// can predate the active event (e.g. a service start right before
+			// the user left). Sorting idle before active would leave the block
+			// open for the whole pause.
 			pauseStart := now.Add(-e.idleThreshold)
+			if pauseStart.Before(e.activeSince) {
+				pauseStart = e.activeSince
+			}
 			if err := e.insertEventAt(ctx, EventIdle, pauseStart, nil); err != nil {
 				return err
 			}
@@ -233,30 +246,46 @@ func (e *Engine) tick(ctx context.Context) error {
 	return nil
 }
 
+// missedPolls reports whether the engine was active but has not polled for
+// longer than idleThreshold plus two poll intervals, which means the system was
+// suspended or the process was stopped in between.
+func (e *Engine) missedPolls(now time.Time) bool {
+	return e.lastState == ActivityActive && !e.lastActiveAt.IsZero() &&
+		now.Sub(e.lastActiveAt) > e.idleThreshold+2*e.pollInterval
+}
+
 // handleSuspendSignal records a suspend event at the current time in
 // response to logind's PrepareForSleep(true) signal. Unlike the polling-based
 // gap detection in tick, which can only backdate the suspend to the last
-// successful poll, this is recorded at the moment the signal arrives, so it
-// is a no-op if the engine already knows it is suspended (e.g. tick's gap
-// detection or a duplicate signal already handled it).
+// successful poll, this is recorded at the moment the signal arrives. The
+// kernel can freeze the process before it reads the signal. It then arrives
+// after the resume, and the suspend is backdated like in tick. The call is a
+// no-op if the engine already knows it is suspended (e.g. tick's gap detection
+// or a duplicate signal already handled it).
 func (e *Engine) handleSuspendSignal(ctx context.Context) {
 	if e.lastState == ActivitySuspended {
 		return
 	}
 
-	now := e.clock.Now()
-	if err := e.insertEventAt(ctx, EventSuspend, now, nil); err != nil {
+	suspendedAt := e.clock.Now()
+	if e.missedPolls(suspendedAt) {
+		suspendedAt = e.lastActiveAt
+	}
+	if err := e.insertEventAt(ctx, EventSuspend, suspendedAt, nil); err != nil {
 		slog.Error("insert suspend event failed", "error", err)
 		return
 	}
 	e.lastState = ActivitySuspended
-	e.reconcileCurrentDay(ctx, now)
+	e.reconcileCurrentDay(ctx, suspendedAt)
 }
 
+// reconcileCurrentDay rebuilds the calendar day of t in the clock's timezone.
+// Timestamps restored from the database are in UTC and must not select the day.
 func (e *Engine) reconcileCurrentDay(ctx context.Context, t time.Time) {
 	if e.reconciler == nil {
 		return
 	}
+	t = t.In(e.clock.Now().Location())
 	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 	if !e.lastReconciledDay.IsZero() && !e.lastReconciledDay.Equal(day) {
 		if err := e.reconciler.RebuildDay(ctx, t.Location(), e.lastReconciledDay); err != nil {

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/smeir/zeitspur/internal/clock"
 	"github.com/smeir/zeitspur/internal/database"
 )
 
@@ -30,7 +31,7 @@ func TestRepository_SetBooked(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	r := NewRepository(db)
+	r := NewRepository(db, clock.System{})
 	if err := r.SetBooked(context.Background(), "2026-06-13", true); err != nil {
 		t.Fatalf("set booked: %v", err)
 	}
@@ -51,7 +52,7 @@ func TestRepository_BookingDay(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	r := NewRepository(db)
+	r := NewRepository(db, clock.System{})
 	if err := r.SetBookingDay(context.Background(), date("2026-06-19")); err != nil {
 		t.Fatalf("set booking day: %v", err)
 	}
@@ -85,7 +86,7 @@ func TestRepository_CorruptTimestampReturnsError(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("insert day status: %v", err)
 	}
-	r := NewRepository(db)
+	r := NewRepository(db, clock.System{})
 	if _, err := r.GetDay(ctx, "2026-06-13"); err == nil {
 		t.Error("GetDay: expected error for corrupt booked_at")
 	}

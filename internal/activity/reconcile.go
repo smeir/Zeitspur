@@ -3,6 +3,7 @@ package activity
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -53,6 +54,13 @@ func (r *Reconciler) RebuildDay(ctx context.Context, loc *time.Location, day tim
 }
 
 func (r *Reconciler) computeBlocks(ctx context.Context, start, end, now time.Time) ([]Block, error) {
+	// A block can be open since long before the window, for example when the
+	// screen is never locked in lock_only mode.
+	openSince, err := OpenBlockStart(ctx, r.db, start)
+	if err != nil {
+		return nil, err
+	}
+
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT occurred_at, event_type FROM activity_events
 		WHERE occurred_at >= ? AND occurred_at < ?
@@ -63,7 +71,46 @@ func (r *Reconciler) computeBlocks(ctx context.Context, start, end, now time.Tim
 	}
 	defer rows.Close()
 
-	return r.buildBlocks(rows, now)
+	return r.buildBlocks(rows, openSince, now)
+}
+
+// OpenBlockStart returns the start of the work block that is open at the given
+// time according to the events before it, or nil when no block is open.
+func OpenBlockStart(ctx context.Context, db *sql.DB, at time.Time) (*time.Time, error) {
+	atStr := at.UTC().Format(time.RFC3339Nano)
+
+	// Position of the last event that ended a block. The zero values sort
+	// before every event when there is none.
+	var endedAt string
+	var endID int64
+	err := db.QueryRowContext(ctx, `
+		SELECT occurred_at, id FROM activity_events
+		WHERE occurred_at < ? AND event_type IN (?, ?, ?)
+		ORDER BY occurred_at DESC, id DESC
+		LIMIT 1
+	`, atStr, string(EventIdle), string(EventLocked), string(EventSuspend)).Scan(&endedAt, &endID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query last block end: %w", err)
+	}
+
+	var startedAt string
+	err = db.QueryRowContext(ctx, `
+		SELECT occurred_at FROM activity_events
+		WHERE (occurred_at, id) > (?, ?) AND occurred_at < ? AND event_type IN (?, ?, ?)
+		ORDER BY occurred_at ASC, id ASC
+		LIMIT 1
+	`, endedAt, endID, atStr, string(EventActive), string(EventUnlocked), string(EventResume)).Scan(&startedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query open block start: %w", err)
+	}
+	start, err := time.Parse(time.RFC3339Nano, startedAt)
+	if err != nil {
+		return nil, fmt.Errorf("parse occurred_at %q: %w", startedAt, err)
+	}
+	return &start, nil
 }
 
 type eventRow struct {
@@ -71,7 +118,9 @@ type eventRow struct {
 	typ        string
 }
 
-func (r *Reconciler) buildBlocks(rows *sql.Rows, now time.Time) ([]Block, error) {
+// buildBlocks pairs start and end events. openSince is the start of a block that
+// was already open before the first event, or nil.
+func (r *Reconciler) buildBlocks(rows *sql.Rows, openSince *time.Time, now time.Time) ([]Block, error) {
 	var events []eventRow
 	for rows.Next() {
 		var e eventRow
@@ -93,6 +142,10 @@ func (r *Reconciler) buildBlocks(rows *sql.Rows, now time.Time) ([]Block, error)
 	var blocks []Block
 	var inBlock bool
 	var blockStart time.Time
+	if openSince != nil {
+		inBlock = true
+		blockStart = *openSince
+	}
 
 	startEvents := map[string]bool{
 		string(EventActive):   true,
@@ -168,12 +221,12 @@ func (r *Reconciler) persistDetectedBlocks(ctx context.Context, day time.Time, b
 		if !segStart.Before(segEnd) {
 			continue
 		}
-		if b.Open {
-			var err error
-			segEnd, ignored, err = r.extendOverlappingIgnoredBlocks(ctx, tx, segStart, segEnd, ignored, now)
-			if err != nil {
-				return err
-			}
+		// A block ignored while it was open ends at the last tick. Extend it
+		// for closed blocks too, or the time up to the closing event would come
+		// back as active work.
+		ignored, err = r.extendOverlappingIgnoredBlocks(ctx, tx, segStart, segEnd, ignored, now)
+		if err != nil {
+			return err
 		}
 		for _, segment := range r.subtractIgnoredBlocks(segStart, segEnd, ignored) {
 			segDate := segment.Start.In(day.Location()).Format("2006-01-02")
@@ -230,7 +283,7 @@ func (r *Reconciler) loadIgnoredBlocks(ctx context.Context, tx *sql.Tx, dateStr 
 	return ignored, nil
 }
 
-func (r *Reconciler) extendOverlappingIgnoredBlocks(ctx context.Context, tx *sql.Tx, start, end time.Time, ignored []ignoredBlock, now string) (time.Time, []ignoredBlock, error) {
+func (r *Reconciler) extendOverlappingIgnoredBlocks(ctx context.Context, tx *sql.Tx, start, end time.Time, ignored []ignoredBlock, now string) ([]ignoredBlock, error) {
 	for i, ig := range ignored {
 		if ig.Start.After(start) || !blocksOverlap(start, end, ig.Start, ig.End) || !ig.End.Before(end) {
 			continue
@@ -238,11 +291,11 @@ func (r *Reconciler) extendOverlappingIgnoredBlocks(ctx context.Context, tx *sql
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE work_blocks SET ended_at = ?, updated_at = ? WHERE id = ?
 		`, end.UTC().Format(time.RFC3339Nano), now, ig.ID); err != nil {
-			return end, ignored, fmt.Errorf("extend ignored block: %w", err)
+			return ignored, fmt.Errorf("extend ignored block: %w", err)
 		}
 		ignored[i].End = end
 	}
-	return end, ignored, nil
+	return ignored, nil
 }
 
 func (r *Reconciler) subtractIgnoredBlocks(start, end time.Time, ignored []ignoredBlock) []Block {

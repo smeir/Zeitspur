@@ -1,4 +1,4 @@
-.PHONY: build test lint run clean deps fmt vet boundaries
+.PHONY: build build-all install test lint run clean deps fmt vet boundaries
 
 BINARY := zeitspur
 BUILD_FLAGS := -trimpath

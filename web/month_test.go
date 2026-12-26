@@ -138,7 +138,7 @@ func newMonthTestServer(t *testing.T, zone, language string, now time.Time) (*Se
 func monthResponse(t *testing.T, srv *Server, path string) string {
 	t.Helper()
 	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+	srv.ServeHTTP(rr, newRequest(http.MethodGet, path, nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("%s: expected 200, got %d: %s", path, rr.Code, rr.Body.String())
 	}

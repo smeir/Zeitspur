@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/smeir/zeitspur/internal/booking"
+	"github.com/smeir/zeitspur/internal/clock"
 	"github.com/smeir/zeitspur/internal/database"
 )
 
@@ -37,7 +38,7 @@ func TestRepository_CreateAndSnapshot(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	br := booking.NewRepository(db)
+	br := booking.NewRepository(db, clock.System{})
 	_ = br.SetBooked(context.Background(), "2026-06-10", true)
 	_ = br.SetBooked(context.Background(), "2026-06-11", false)
 
@@ -46,7 +47,7 @@ func TestRepository_CreateAndSnapshot(t *testing.T) {
 		{Date: "2026-06-11", Booked: false, TrackedMinutes: 240},
 	}
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	closure, err := cr.Create(context.Background(), "2026-06-11", days)
 	if err != nil {
 		t.Fatalf("create closure: %v", err)
@@ -67,14 +68,14 @@ func TestRepository_DifferenceDetection(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	br := booking.NewRepository(db)
+	br := booking.NewRepository(db, clock.System{})
 	_ = br.SetBooked(context.Background(), "2026-06-10", true)
 
 	days := []DaySummary{
 		{Date: "2026-06-10", Booked: true, TrackedMinutes: 480},
 	}
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	closure, err := cr.Create(context.Background(), "2026-06-10", days)
 	if err != nil {
 		t.Fatalf("create closure: %v", err)
@@ -96,7 +97,7 @@ func TestRepository_ConcurrentLock(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	locked, err := cr.AcquireLock(context.Background())
 	if err != nil || !locked {
 		t.Fatalf("first lock failed: %v", err)
@@ -117,7 +118,7 @@ func TestRepository_PeriodStart_AfterLastClosure(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	_, err := cr.Create(context.Background(), "2026-06-10", []DaySummary{
 		{Date: "2026-06-01", Booked: true, TrackedMinutes: 480},
 		{Date: "2026-06-10", Booked: true, TrackedMinutes: 480},
@@ -143,7 +144,7 @@ func TestRepository_PeriodStart_FromEarliestWorkBlock(t *testing.T) {
 	insertWorkBlock(t, db, "2026-05-12", "2026-05-12T08:00:00Z", "2026-05-12T16:00:00Z")
 	insertWorkBlock(t, db, "2026-05-15", "2026-05-15T08:00:00Z", "2026-05-15T16:00:00Z")
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	bookingDay := time.Date(2026, 5, 31, 0, 0, 0, 0, time.UTC)
 	got, err := cr.PeriodStart(context.Background(), bookingDay)
 	if err != nil {
@@ -158,7 +159,7 @@ func TestRepository_PeriodStart_FallbackToBookingDay(t *testing.T) {
 	db := newTestDB(t)
 	defer db.Close()
 
-	cr := NewRepository(db)
+	cr := NewRepository(db, clock.System{})
 	bookingDay := time.Date(2026, 4, 30, 0, 0, 0, 0, time.UTC)
 	got, err := cr.PeriodStart(context.Background(), bookingDay)
 	if err != nil {
@@ -179,7 +180,57 @@ func TestRepository_CorruptClosedAtReturnsError(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("insert closure: %v", err)
 	}
-	if _, err := NewRepository(db).List(ctx); err == nil {
+	if _, err := NewRepository(db, clock.System{}).List(ctx); err == nil {
 		t.Error("expected error for corrupt closed_at")
+	}
+}
+
+func TestRepository_GetUnknownIDReturnsNil(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	c, err := NewRepository(db, clock.System{}).Get(context.Background(), 999)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if c != nil {
+		t.Fatalf("got closure %+v, want nil", c)
+	}
+}
+
+// TestRepository_StaleLockIsReplaced covers a process that died while it held
+// the lock; without expiry every later closure would be refused.
+func TestRepository_StaleLockIsReplaced(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+	cr := NewRepository(db, clock.System{})
+	if locked, err := cr.AcquireLock(ctx); err != nil || !locked {
+		t.Fatalf("first lock: locked=%v err=%v", locked, err)
+	}
+	if _, err := db.Exec(`UPDATE closure_lock SET locked_at = '2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatalf("age lock: %v", err)
+	}
+	if locked, err := cr.AcquireLock(ctx); err != nil || !locked {
+		t.Fatalf("stale lock not replaced: locked=%v err=%v", locked, err)
+	}
+}
+
+func TestRepository_PeriodStart_IgnoresDeletedBlocks(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	insertWorkBlock(t, db, "2026-05-01", "2026-05-01T09:00:00Z", "2026-05-01T10:00:00Z")
+	insertWorkBlock(t, db, "2026-06-10", "2026-06-10T09:00:00Z", "2026-06-10T10:00:00Z")
+	if _, err := db.Exec(`UPDATE work_blocks SET status = 'deleted' WHERE work_date = '2026-05-01'`); err != nil {
+		t.Fatalf("delete block: %v", err)
+	}
+	start, err := NewRepository(db, clock.System{}).PeriodStart(context.Background(), time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("period start: %v", err)
+	}
+	if got := start.Format("2006-01-02"); got != "2026-06-10" {
+		t.Errorf("period start = %s, want 2026-06-10", got)
 	}
 }

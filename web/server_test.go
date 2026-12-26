@@ -44,7 +44,7 @@ func newTestServer(t *testing.T) (*Server, *sql.DB) {
 
 func TestServer_CSRFRejectsStateChange(t *testing.T) {
 	srv, _ := newTestServer(t)
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/block", strings.NewReader("start_hour=09&start_minute=00&end_hour=10&end_minute=00"))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/block", strings.NewReader("start_hour=09&start_minute=00&end_hour=10&end_minute=00"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
@@ -57,7 +57,7 @@ func TestServer_DayBookingRouteRemoved(t *testing.T) {
 	srv, _ := newTestServer(t)
 	token := fetchCSRToken(t, srv)
 	body := "csrf_token=" + token + "&booked=true"
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/book", strings.NewReader(body))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/book", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -69,7 +69,7 @@ func TestServer_DayBookingRouteRemoved(t *testing.T) {
 
 func fetchCSRToken(t *testing.T, srv *Server) string {
 	t.Helper()
-	getReq := httptest.NewRequest(http.MethodGet, "/day/2026-06-13", nil)
+	getReq := newRequest(http.MethodGet, "/day/2026-06-13", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, getReq)
 	if rr.Code != http.StatusOK {
@@ -89,7 +89,7 @@ func TestServer_AddManualBlock(t *testing.T) {
 	token := fetchCSRToken(t, srv)
 
 	body := "csrf_token=" + token + "&start_hour=09&start_minute=30&end_hour=12&end_minute=00&note=test"
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/block", strings.NewReader(body))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/block", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -121,7 +121,7 @@ func TestServer_BlockIgnoreAndUnignore(t *testing.T) {
 
 	ignore := func(path string) {
 		body := "csrf_token=" + token
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req := newRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 		rr := httptest.NewRecorder()
@@ -163,7 +163,7 @@ func TestServer_BlockDeleteManual(t *testing.T) {
 
 	token := fetchCSRToken(t, srv)
 	body := "csrf_token=" + token
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/block/1/delete", strings.NewReader(body))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/block/1/delete", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -189,7 +189,7 @@ func TestServer_BlockDeleteDatabaseErrorReturns500(t *testing.T) {
 	}
 
 	body := "csrf_token=" + token
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/block/1/delete", strings.NewReader(body))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/block/1/delete", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -207,7 +207,7 @@ func TestServer_DayViewSurvivesDayStatusError(t *testing.T) {
 		t.Fatalf("drop table: %v", err)
 	}
 	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/day/2026-06-13", nil))
+	srv.ServeHTTP(rr, newRequest(http.MethodGet, "/day/2026-06-13", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
 	}
@@ -220,7 +220,7 @@ func TestServer_BookingDayDatabaseErrorReturns500(t *testing.T) {
 		t.Fatalf("drop table: %v", err)
 	}
 	for _, body := range []string{"action=set&date=2026-06-30", "action=remove"} {
-		req := httptest.NewRequest(http.MethodPost, "/booking-day", strings.NewReader("csrf_token="+token+"&"+body))
+		req := newRequest(http.MethodPost, "/booking-day", strings.NewReader("csrf_token="+token+"&"+body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 		rr := httptest.NewRecorder()
@@ -251,7 +251,7 @@ func TestServer_ReadViewsLogQueryErrors(t *testing.T) {
 	} {
 		logs.Reset()
 		rr := httptest.NewRecorder()
-		srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		srv.ServeHTTP(rr, newRequest(http.MethodGet, path, nil))
 		if rr.Code != http.StatusOK {
 			t.Errorf("%s: expected 200, got %d", path, rr.Code)
 		}
@@ -273,7 +273,7 @@ func TestServer_BlockIgnoreFallbackByTime(t *testing.T) {
 
 	token := fetchCSRToken(t, srv)
 	body := "csrf_token=" + token + "&started_at=2026-06-13T09:00:00Z&ended_at=2026-06-13T10:00:00Z"
-	req := httptest.NewRequest(http.MethodPost, "/day/2026-06-13/block/999/ignore", strings.NewReader(body))
+	req := newRequest(http.MethodPost, "/day/2026-06-13/block/999/ignore", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -293,7 +293,7 @@ func TestServer_BlockIgnoreFallbackByTime(t *testing.T) {
 
 func TestServer_StaticAssets(t *testing.T) {
 	srv, _ := newTestServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/static/htmx.min.js", nil)
+	req := newRequest(http.MethodGet, "/static/htmx.min.js", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -303,7 +303,7 @@ func TestServer_StaticAssets(t *testing.T) {
 
 func TestServer_SettingsRendersCopilotFields(t *testing.T) {
 	srv, _ := newTestServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/settings", nil)
+	req := newRequest(http.MethodGet, "/settings", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -350,7 +350,7 @@ func TestServer_SettingsSavePersistsCopilotFields(t *testing.T) {
 	form.Set("copilot_daily_limit", "1800")
 	form.Set("copilot_display_unit", "dollars")
 
-	req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
+	req := newRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -399,7 +399,7 @@ func TestServer_SettingsSaveRejectsInvalidDailyLimit(t *testing.T) {
 	form.Set("copilot_gh_path", "gh")
 	form.Set("copilot_daily_limit", "abc") // non-numeric
 
-	req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
+	req := newRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 	rr := httptest.NewRecorder()
@@ -427,7 +427,7 @@ func TestServer_CopilotPageRendersStatusCard(t *testing.T) {
 	ctx := context.Background()
 
 	// Empty state: renders the no-data placeholder, not a broken template.
-	req := httptest.NewRequest(http.MethodGet, "/copilot", nil)
+	req := newRequest(http.MethodGet, "/copilot", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -449,7 +449,7 @@ func TestServer_CopilotPageRendersStatusCard(t *testing.T) {
 		t.Fatalf("store snapshot: %v", err)
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/copilot", nil)
+	req = newRequest(http.MethodGet, "/copilot", nil)
 	rr = httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -489,7 +489,7 @@ func TestServer_CopilotPageLogsQueryErrors(t *testing.T) {
 	get := func() {
 		t.Helper()
 		rr := httptest.NewRecorder()
-		srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/copilot", nil))
+		srv.ServeHTTP(rr, newRequest(http.MethodGet, "/copilot", nil))
 		if rr.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", rr.Code)
 		}
@@ -546,7 +546,7 @@ func TestServer_CopilotPageRendersDollarAmounts(t *testing.T) {
 		}
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/copilot", nil)
+	req := newRequest(http.MethodGet, "/copilot", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -578,7 +578,7 @@ func TestServer_CopilotPageHidesQuotaOnFailedFetch(t *testing.T) {
 		t.Fatalf("store snapshot: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/copilot", nil)
+	req := newRequest(http.MethodGet, "/copilot", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -640,7 +640,7 @@ func TestServer_CopilotPageClassifiesFetchError(t *testing.T) {
 				t.Fatalf("store snapshot: %v", err)
 			}
 
-			req := httptest.NewRequest(http.MethodGet, "/copilot", nil)
+			req := newRequest(http.MethodGet, "/copilot", nil)
 			rr := httptest.NewRecorder()
 			srv.ServeHTTP(rr, req)
 			if rr.Code != http.StatusOK {
@@ -675,7 +675,7 @@ func TestServer_LocalizedDayView(t *testing.T) {
 		t.Fatalf("insert detected block: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/day/2026-06-13", nil)
+	req := newRequest(http.MethodGet, "/day/2026-06-13", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -710,7 +710,7 @@ func TestServer_EnglishDayView(t *testing.T) {
 		t.Fatalf("new server: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/day/2026-06-13", nil)
+	req := newRequest(http.MethodGet, "/day/2026-06-13", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -798,7 +798,7 @@ func TestServer_ClosurePagesFormatDurations(t *testing.T) {
 
 	assertClosureDuration := func(path string, want ...string) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := newRequest(http.MethodGet, path, nil)
 		rr := httptest.NewRecorder()
 		srv.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
@@ -823,7 +823,7 @@ func TestServer_DayViewReflectsInactiveActivityStatus(t *testing.T) {
 	srv, _ := newTestServer(t)
 	srv.provider.(*activity.MockProvider).SetState(activity.ActivityIdle)
 
-	req := httptest.NewRequest(http.MethodGet, "/day/2026-06-13", nil)
+	req := newRequest(http.MethodGet, "/day/2026-06-13", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -861,7 +861,7 @@ func TestServer_WeekNavigation(t *testing.T) {
 	}
 
 	// Current week: no jump-to-current button, but prev/next links present.
-	req := httptest.NewRequest(http.MethodGet, "/week", nil)
+	req := newRequest(http.MethodGet, "/week", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -884,7 +884,7 @@ func TestServer_WeekNavigation(t *testing.T) {
 	}
 
 	// Previous week: jump-to-current button should now appear.
-	req = httptest.NewRequest(http.MethodGet, "/week?date=2026-06-08", nil)
+	req = newRequest(http.MethodGet, "/week?date=2026-06-08", nil)
 	rr = httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -925,7 +925,7 @@ func TestServer_WeekNavigationTimezone(t *testing.T) {
 
 	// 2026-06-08 is a Monday (ISO week 24). With the buggy time.Parse path it
 	// would shift to Sunday 2026-06-07 20:00 EDT and land in ISO week 23.
-	req := httptest.NewRequest(http.MethodGet, "/week?date=2026-06-08", nil)
+	req := newRequest(http.MethodGet, "/week?date=2026-06-08", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -979,7 +979,7 @@ func TestServer_ClosePreviewAndClose(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/booking/close-preview", nil))
+	srv.ServeHTTP(rr, newRequest(http.MethodGet, "/booking/close-preview", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("preview: expected 200, got %d", rr.Code)
 	}
@@ -990,7 +990,7 @@ func TestServer_ClosePreviewAndClose(t *testing.T) {
 	token := fetchCSRToken(t, srv)
 	post := func(body string) int {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/booking/close", strings.NewReader("csrf_token="+token+body))
+		req := newRequest(http.MethodPost, "/booking/close", strings.NewReader("csrf_token="+token+body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: token})
 		rr := httptest.NewRecorder()
@@ -1067,7 +1067,7 @@ func TestServer_BookingListsDaysAfterOverdueBookingDay(t *testing.T) {
 		t.Fatalf("insert booking day: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/booking", nil)
+	req := newRequest(http.MethodGet, "/booking", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -1092,7 +1092,7 @@ func TestServer_BookingListsDaysWithoutBookingDay(t *testing.T) {
 		t.Fatalf("insert blocks: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/booking", nil)
+	req := newRequest(http.MethodGet, "/booking", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {

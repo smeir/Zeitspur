@@ -9,7 +9,7 @@
   {{if .Unbooked}}<p class="changed">{{ Tf "UnbookedDaysWarning" (dict "Count" .Unbooked) }}</p>{{end}}
   <form action="/booking/close" method="post">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <label><input type="checkbox" name="confirm" value="true" required> {{ T "AcknowledgeUnbooked" }}</label>
+    {{if .Unbooked}}<label><input type="checkbox" name="confirm" value="true" required> {{ T "AcknowledgeUnbooked" }}</label>{{end}}
     <button type="submit">{{ T "CloseBookingPeriod" }}</button>
   </form>
 </div>

@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,10 +124,13 @@ type CopilotConfig struct {
 	DisplayUnit   string `toml:"display_unit"`
 }
 
-// Duration helpers after parsing.
+// PollInterval returns the interval between activity polls. Validate rejects
+// unparsable values, so only an empty value falls back to the default.
 func (c Config) PollInterval() time.Duration {
 	return parseDuration(c.Activity.PollInterval, DefaultPollInterval)
 }
+
+// IdleThreshold returns the time without input after which the user is idle.
 func (c Config) IdleThreshold() time.Duration {
 	return parseDuration(c.Activity.IdleThreshold, DefaultIdleThreshold)
 }
@@ -314,6 +319,18 @@ func Write(path string, cfg Config) error {
 
 // Validate checks that configuration values are acceptable.
 func (c Config) Validate() error {
+	for _, d := range []struct{ name, value string }{
+		{"poll_interval", c.Activity.PollInterval},
+		{"idle_threshold", c.Activity.IdleThreshold},
+		{"copilot.fetch_interval", c.Copilot.FetchInterval},
+	} {
+		if d.value == "" {
+			continue
+		}
+		if _, err := time.ParseDuration(d.value); err != nil {
+			return fmt.Errorf("invalid %s %q: use a duration such as \"30s\", \"5m\", or \"1h\"", d.name, d.value)
+		}
+	}
 	if c.PollInterval() <= 0 {
 		return fmt.Errorf("poll_interval must be positive")
 	}
@@ -329,6 +346,13 @@ func (c Config) Validate() error {
 	}
 	if c.Server.ListenAddress == "" {
 		return fmt.Errorf("listen_address must not be empty")
+	}
+	_, port, err := net.SplitHostPort(c.Server.ListenAddress)
+	if err != nil {
+		return fmt.Errorf("invalid listen_address %q: use host:port", c.Server.ListenAddress)
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return fmt.Errorf("invalid listen_address %q: port must be between 1 and 65535", c.Server.ListenAddress)
 	}
 	if c.App.Timezone != "" && c.App.Timezone != "local" {
 		if _, err := time.LoadLocation(c.App.Timezone); err != nil {

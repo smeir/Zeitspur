@@ -33,7 +33,7 @@ flowchart LR
   web --> config
 ```
 
-The `zeitspur` binary has six subcommands: `serve`, `status`, `open`, `install`, `uninstall`, and `version`. `serve` is the runtime command used by the systemd user service. It starts the activity collection engine and the local HTTP server in the same process.
+The `zeitspur` binary has six subcommands: `serve`, `status`, `open`, `install`, `uninstall`, and `version`. `serve` is the runtime command used by the systemd user service. It starts the activity collection engine and the local HTTP server in the same process. A file lock on `zeitspur.db.pid` allows one instance per database. On shutdown it waits for the engine and the Copilot fetcher before it closes the database, so the final `suspend` event is stored.
 
 Key principles:
 
@@ -163,25 +163,25 @@ sequenceDiagram
 
 | Provider | File | Behaviour |
 | --- | --- | --- |
-| GNOME/Mutter | `internal/activity/gnome_provider.go` | Queries `org.gnome.Mutter.IdleMonitor` for idle time and `org.gnome.ScreenSaver` (falling back to `org.freedesktop.ScreenSaver`) for lock state. |
-| Freedesktop | `internal/activity/freedesktop_provider.go` | Generic fallback that queries `org.freedesktop.ScreenSaver` and `org.kde.screensaver` for idle time and lock state, covering KDE and other freedesktop-compatible desktops. |
+| GNOME/Mutter | `internal/activity/gnome_provider.go` | Queries `org.gnome.Mutter.IdleMonitor` for idle time and logind for lock state. |
+| Freedesktop | `internal/activity/freedesktop_provider.go` | Generic fallback that queries `org.freedesktop.ScreenSaver` and `org.kde.screensaver` for idle time and logind for lock state, covering KDE and other freedesktop-compatible desktops. |
 | Lock only | `internal/activity/lock_only_provider.go` | Uses logind lock state only. It reports unlocked sessions as active, so idle time is ignored while screen lock and suspend still end work blocks. |
-| Mock | `internal/activity/mock.go` | Programmable state for tests and fallback when D-Bus is unavailable. |
+| Mock | `internal/activity/mock.go` | Programmable state for tests. |
 
-The GNOME and Freedesktop providers also read the logind session lock state when the system bus allows it. They connect to logind only after their idle probe succeeds, so a rejected provider leaves no system bus connection open. Without logind they log a warning and use their screensaver lock query alone.
+The GNOME and Freedesktop providers also read the logind session lock state when the system bus allows it. They connect to logind only after their idle probe succeeds, so a rejected provider leaves no system bus connection open. Without logind they log a warning and report idle time only. The lock state comes from the session of the process or, for the systemd user service, from the user's display session (`User.Display`), so an SSH or TTY login is never read by mistake. When that session disappears after a logout, the next query looks it up again.
 
-At startup the CLI chooses providers based on `activity.mode`. In `idle_and_lock` mode it tries GNOME → Freedesktop, so KDE and other freedesktop-compatible desktops are used automatically when the GNOME-specific interfaces are not present. In `lock_only` mode it uses the lock-only provider.
+At startup the CLI chooses providers based on `activity.mode`. In `idle_and_lock` mode it tries GNOME → Freedesktop, so KDE and other freedesktop-compatible desktops are used automatically when the GNOME-specific interfaces are not present. In `lock_only` mode it uses the lock-only provider. The engine and the HTTP handlers share this provider, so `autoProvider` serializes access with a mutex and limits each query to 5 seconds. If no provider is available, it connects again on the next query.
 
 The engine (`internal/activity/engine.go`) runs a ticker at `poll_interval`. On each tick it asks the provider for the current state and records an event only when the state changes:
 
 - `active` is emitted whenever the user becomes active after `idle`, `locked`, or `suspended`.
-- `idle` is emitted once `idle_threshold` has passed since the last activity in `idle_and_lock` mode; the timestamp is back-dated to the real idle start. `lock_only` mode does not emit idle events.
+- `idle` is emitted once `idle_threshold` has passed since the last activity in `idle_and_lock` mode; the timestamp is back-dated to the real idle start, but never before the event that started the active period. Otherwise it would sort before that event and leave the block open. `lock_only` mode does not emit idle events.
 - `locked` / `unlocked` and `suspend` / `resume` map directly to lock and power events.
 - `provider_error` is recorded once per consecutive failure with error metadata.
 
 Suspend/resume detection has two layers, independent of the chosen `ActivityProvider`:
 
-1. **Primary: logind signal.** `Engine.Run` subscribes to `org.freedesktop.login1.Manager.PrepareForSleep` on the system bus (`internal/activity/logind.go`'s `sleepWatcher`). `PrepareForSleep(true)` records a `suspend` event at the exact signal time; `PrepareForSleep(false)` (resume) triggers an immediate poll instead of waiting for the next tick, so the post-resume state and its timestamp are as accurate as possible. Subscribing is best-effort: if the system bus or logind is unavailable, the engine logs a warning and relies solely on layer 2.
+1. **Primary: logind signal.** `Engine.Run` subscribes to `org.freedesktop.login1.Manager.PrepareForSleep` on the system bus (`internal/activity/logind.go`'s `sleepWatcher`). `PrepareForSleep(true)` records a `suspend` event at the exact signal time. If the process was frozen before it read the signal, the polls since the last activity are missing, and the event is back-dated as in layer 2. `PrepareForSleep(false)` (resume) triggers an immediate poll instead of waiting for the next tick, so the post-resume state and its timestamp are as accurate as possible. Subscribing is best-effort: if the system bus or logind is unavailable, the engine logs a warning and relies solely on layer 2.
 2. **Fallback: polling gap detection.** `tick` also compares the wall-clock time since the last active tick to `idle_threshold + 2*poll_interval`. If that gap is exceeded, it retroactively inserts a `suspend` event at the last known active time. This catches suspends even if the signal above was missed or is unavailable, at the cost of a coarser (back-dated) timestamp.
 
 Both layers only ever call `clock.Clock.Now()`, never `time.Now()` directly. This matters specifically for gap detection: `clock.System.Now()` strips the monotonic clock reading (`Round(0)`) before returning, because Go's monotonic clock is backed by `CLOCK_MONOTONIC` on Linux, which does not advance while the system is suspended. Without stripping it, `now.Sub(lastActiveAt)` would silently use the near-zero monotonic delta instead of the real wall-clock gap after a suspend/resume cycle, and the fallback in layer 2 would never trigger — which is exactly what happened in production before this was fixed.
@@ -190,9 +190,10 @@ The reconciler (`internal/activity/reconcile.go`) computes `work_blocks` from th
 
 - A block starts on `active`, `unlocked`, or `resume`.
 - A block ends on `idle`, `locked`, or `suspend`.
-- Blocks that cross midnight are split per calendar day.
+- Blocks that cross midnight are split per calendar day in the configured timezone, which `clock.System.Location` carries.
+- `OpenBlockStart` finds a block that opened before the loaded event window, for example when the screen is never locked in `lock_only` mode. The Day view uses the same function for the running block.
 - Only `detected`/`active` blocks are replaced on each rebuild; manual blocks and ignored/deleted blocks are preserved.
-- Ignored detected blocks are subtracted from newly computed detected blocks; if the user ignores the currently open block, later active ticks extend that ignored block instead of recreating it as active.
+- Ignored detected blocks are subtracted from newly computed detected blocks; if the user ignores the currently open block, later rebuilds extend that ignored block, including the time up to the event that closes it, instead of recreating it as active.
 
 All state names are defined in `internal/activity/types.go`.
 
@@ -220,7 +221,7 @@ A failed fetch is classified into a stable `ErrorKind` (`internal/copilot/fetche
 | --- | --- | --- |
 | `unavailable` | HTTP 5xx (GitHub outage) | yes |
 | `rate_limited` | HTTP 429, or 403 mentioning a rate limit | yes |
-| `network` | transport errors, cancelled/timed-out context | yes |
+| `network` | transport errors, or `gh` did not finish within 30 seconds | yes |
 | `auth` | HTTP 401, gh exit code 4, "gh auth login" hints | no |
 | `forbidden` | HTTP 403 (token scopes, SAML/SSO) | no |
 | `no_seat` | HTTP 404 (no Copilot access) | no |
@@ -298,8 +299,8 @@ flowchart TD
 
 - `PeriodStart` determines the first day of the next open period from the last closure, the earliest work block, or the Booking Day.
 - `Create` writes an immutable `booking_closures` record plus one `booking_closure_days` snapshot row per day.
-- `HasDifferenceSinceClosure` compares current `day_status` revisions and booked flags against the snapshot.
-- A simple advisory lock in `closure_lock` prevents concurrent closures. The close handler releases it with a context that ignores request cancellation, so an aborted request cannot leave the lock behind.
+- `HasDifferenceSinceClosure` compares the current booked flags in `day_status` against the snapshot.
+- A simple advisory lock in `closure_lock` prevents concurrent closures. The close handler releases it with a context that ignores request cancellation, so an aborted request cannot leave the lock behind. A lock older than one minute belongs to a dead process and is replaced.
 
 Closing a period requires confirmation when unbooked days remain. After a successful closure the Booking Day is cleared.
 
@@ -318,6 +319,8 @@ flowchart LR
 ```
 
 `web.Server` (`web/server.go`) configures the chi router and renders embedded templates. It supports German and English via `internal/i18n`. Templates are parsed once per locale at startup and share `layout.html` plus a content template.
+
+While the server listens on a loopback address, requests are only accepted for `localhost`, `*.localhost`, or a loopback IP in the `Host` header. This stops DNS rebinding, where a foreign website resolves to `127.0.0.1` and becomes same-origin for the browser, which would bypass the CSRF check. A server bound to another address is not checked, because it is reachable under names Zeitspur cannot know.
 
 CSRF protection applies to every non-GET/HEAD request:
 
@@ -516,11 +519,13 @@ Unit tests cover:
 - `internal/activity/engine_test.go` for polling, event insertion, and suspend/resume signal handling.
 - `internal/clock/clock_test.go` for the monotonic-clock-stripping guarantee of `System.Now()`.
 - `internal/timeline/timeline_test.go` for aggregation.
-- `internal/booking/repository_test.go` and `internal/booking/changed_test.go` for booking state.
+- `internal/booking/repository_test.go` for booking state.
 - `internal/closure/repository_test.go` for closure snapshots.
 - `internal/config/config_test.go` for configuration loading and validation.
 - `internal/i18n/catalog_test.go` for translation keys.
+- `cmd/zeitspur/main_test.go` for provider reconnects and the single-instance lock.
 - `web/server_test.go` for CSRF, booking, and localization.
+- `web/review_test.go` for the host check, error responses, block updates on outdated pages, and timezone handling.
 - `web/month_test.go` for complete calendar weeks, month/week total boundaries, ISO week-years, localization, and timezone/DST handling.
 
 ## Build And Test

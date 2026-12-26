@@ -8,7 +8,12 @@ import (
 	"time"
 
 	"github.com/smeir/zeitspur/internal/booking"
+	"github.com/smeir/zeitspur/internal/clock"
 )
+
+// lockTimeout is the age after which a closure lock counts as abandoned. A
+// closure takes milliseconds, so an older lock belongs to a dead process.
+const lockTimeout = time.Minute
 
 // Closure represents an immutable booking-period closure record.
 type Closure struct {
@@ -46,12 +51,13 @@ type DaySummary struct {
 
 // Repository provides persistence for closures.
 type Repository struct {
-	db *sql.DB
+	db  *sql.DB
+	clk clock.Clock
 }
 
 // NewRepository creates a closure repository.
-func NewRepository(db *sql.DB) *Repository {
-	return &Repository{db: db}
+func NewRepository(db *sql.DB, clk clock.Clock) *Repository {
+	return &Repository{db: db, clk: clk}
 }
 
 // LastClosure returns the most recent closure, if any.
@@ -90,14 +96,15 @@ func (r *Repository) List(ctx context.Context) ([]Closure, error) {
 	return closures, rows.Err()
 }
 
-// Get returns a closure by ID including its day snapshot.
+// Get returns a closure by ID including its day snapshot, or nil if it does not
+// exist.
 func (r *Repository) Get(ctx context.Context, id int) (*Closure, error) {
 	c, err := r.scanClosure(r.db.QueryRowContext(ctx, `
 		SELECT id, period_start, period_end, booking_day, closed_at,
 			tracked_workday_count, booked_workday_count, unbooked_workday_count, tracked_minutes_snapshot
 		FROM booking_closures WHERE id = ?
 	`, id))
-	if err != nil {
+	if err != nil || c == nil {
 		return nil, err
 	}
 	days, err := r.listDays(ctx, id)
@@ -128,7 +135,7 @@ func (r *Repository) Create(ctx context.Context, bookingDay string, days []DaySu
 		}
 	}
 
-	closedAt := time.Now().UTC()
+	closedAt := r.clk.Now().UTC()
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -171,15 +178,8 @@ func (r *Repository) Create(ctx context.Context, bookingDay string, days []DaySu
 	return r.Get(ctx, closureID)
 }
 
-// IsLocked tries to acquire a closure lock to prevent concurrent closures.
-func (r *Repository) IsLocked(ctx context.Context) (bool, error) {
-	// Simple advisory lock via a dedicated table row.
-	var locked int
-	err := r.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT 1 FROM closure_lock WHERE id = 1), 0)`).Scan(&locked)
-	return locked == 1, err
-}
-
-// AcquireLock attempts to acquire the closure lock.
+// AcquireLock attempts to acquire the closure lock. A lock older than
+// lockTimeout is replaced.
 func (r *Repository) AcquireLock(ctx context.Context) (bool, error) {
 	_, err := r.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS closure_lock (
@@ -190,10 +190,12 @@ func (r *Repository) AcquireLock(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	now := r.clk.Now().UTC()
 	res, err := r.db.ExecContext(ctx, `
 		INSERT INTO closure_lock (id, locked_at) VALUES (1, ?)
-		ON CONFLICT(id) DO NOTHING
-	`, time.Now().UTC().Format(time.RFC3339Nano))
+		ON CONFLICT(id) DO UPDATE SET locked_at = excluded.locked_at
+		WHERE closure_lock.locked_at < ?
+	`, now.Format(time.RFC3339Nano), now.Add(-lockTimeout).Format(time.RFC3339Nano))
 	if err != nil {
 		return false, err
 	}
@@ -223,7 +225,7 @@ func (r *Repository) PeriodStart(ctx context.Context, bookingDay time.Time) (tim
 		return end.AddDate(0, 0, 1), nil
 	}
 
-	row := r.db.QueryRowContext(ctx, `SELECT MIN(work_date) FROM work_blocks`)
+	row := r.db.QueryRowContext(ctx, `SELECT MIN(work_date) FROM work_blocks WHERE status != 'deleted'`)
 	var minDate sql.NullString
 	if err := row.Scan(&minDate); err != nil {
 		return time.Time{}, fmt.Errorf("min work date: %w", err)
@@ -238,7 +240,7 @@ func (r *Repository) PeriodStart(ctx context.Context, bookingDay time.Time) (tim
 	return bookingDay, nil
 }
 
-// HasDifferenceSinceClosure reports whether current data differs from the snapshot.
+// HasDifferenceSinceClosure reports whether booked flags differ from the snapshot.
 func (r *Repository) HasDifferenceSinceClosure(ctx context.Context, closureID int, statuses []*booking.DayStatus) (bool, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT work_date, booked_snapshot
@@ -262,6 +264,9 @@ func (r *Repository) HasDifferenceSinceClosure(ctx context.Context, closureID in
 		snapshot[date] = struct {
 			booked bool
 		}{booked: booked}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
 	}
 
 	for _, ds := range statuses {

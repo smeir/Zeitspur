@@ -62,6 +62,10 @@ func (f *Fetcher) Run(ctx context.Context) error {
 // logged once on transition (nil→err and err→nil) instead of every tick.
 func (f *Fetcher) poll(ctx context.Context) {
 	snap, err := f.provider.Fetch(ctx)
+	if ctx.Err() != nil {
+		// Shutting down: an aborted fetch is not a failure worth recording.
+		return
+	}
 	now := f.clock.Now().UTC()
 	if err != nil {
 		kind := KindOf(err)

@@ -275,6 +275,41 @@ func TestValidate_InvalidDurations(t *testing.T) {
 			errSub: "listen_address",
 		},
 		{
+			name: "unparsable poll interval",
+			setup: func(c *Config) {
+				c.Activity.PollInterval = "5 seconds"
+			},
+			errSub: "poll_interval",
+		},
+		{
+			name: "idle threshold without unit",
+			setup: func(c *Config) {
+				c.Activity.IdleThreshold = "300"
+			},
+			errSub: "idle_threshold",
+		},
+		{
+			name: "unparsable copilot fetch interval",
+			setup: func(c *Config) {
+				c.Copilot.FetchInterval = "hourly"
+			},
+			errSub: "fetch_interval",
+		},
+		{
+			name: "listen address without port",
+			setup: func(c *Config) {
+				c.Server.ListenAddress = "127.0.0.1"
+			},
+			errSub: "listen_address",
+		},
+		{
+			name: "listen address with invalid port",
+			setup: func(c *Config) {
+				c.Server.ListenAddress = "127.0.0.1:87870"
+			},
+			errSub: "listen_address",
+		},
+		{
 			name: "negative copilot daily limit",
 			setup: func(c *Config) {
 				c.Copilot.DailyLimit = -1

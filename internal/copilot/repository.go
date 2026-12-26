@@ -78,7 +78,7 @@ func (r *Repository) Range(ctx context.Context, start, end time.Time) ([]*Snapsh
 		FROM copilot_snapshots
 		WHERE fetched_at >= ? AND fetched_at <= ? AND ok = 1
 		ORDER BY fetched_at ASC, id ASC
-	`, start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+	`, lowerBound(start), end.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +126,7 @@ func (r *Repository) FirstBefore(ctx context.Context, t time.Time) (*Snapshot, e
 		WHERE fetched_at < ? AND ok = 1
 		ORDER BY fetched_at DESC, id DESC
 		LIMIT 1
-	`, t.UTC().Format(time.RFC3339Nano))
+	`, lowerBound(t))
 	s, err := scanSnapshot(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -310,6 +310,13 @@ func TotalConsumed(entries []DailyConsumption) float64 {
 		total += e.Consumed
 	}
 	return total
+}
+
+// lowerBound formats t for comparison with stored RFC3339Nano strings. Those
+// drop trailing zeros, and "." sorts before "Z", so "00:00:00Z" would sort after
+// "00:00:00.5Z". Fixed-width fractions keep the first second in range.
+func lowerBound(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z07:00")
 }
 
 func nullTime(t time.Time) any {

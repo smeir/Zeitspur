@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,13 +78,23 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Usage: zeitspur <serve|status|open|install|uninstall|version>\n")
 }
 
+// providerTimeout bounds one state query so a hanging D-Bus service blocks
+// neither the engine nor the web UI.
+const providerTimeout = 5 * time.Second
+
+// autoProvider picks a provider on first use and again after a failure. The
+// engine and the HTTP handlers share it, so mu guards current.
 type autoProvider struct {
 	idleThreshold time.Duration
 	activityMode  string
-	current       activity.ActivityProvider
+
+	mu      sync.Mutex
+	current activity.ActivityProvider
 }
 
 func (a *autoProvider) Name() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.current != nil {
 		return a.current.Name()
 	}
@@ -87,21 +102,18 @@ func (a *autoProvider) Name() string {
 }
 
 func (a *autoProvider) CurrentState(ctx context.Context) (activity.ActivityState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.current == nil {
-		var err error
-		if a.activityMode == config.ActivityModeLockOnly {
-			a.current, err = activity.NewLockOnlyProvider()
-		} else {
-			a.current, err = activity.NewGNOMEProvider(a.idleThreshold)
-			if err != nil {
-				a.current, err = activity.NewFreedesktopProvider(a.idleThreshold)
-			}
-		}
+		provider, err := a.connect()
 		if err != nil {
 			return activity.ActivityUnknown, fmt.Errorf("no activity provider available: %w", err)
 		}
+		a.current = provider
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
+	defer cancel()
 	state, err := a.current.CurrentState(ctx)
 	if err != nil {
 		// Drop the broken provider; the state error is the one to report.
@@ -112,11 +124,36 @@ func (a *autoProvider) CurrentState(ctx context.Context) (activity.ActivityState
 	return state, nil
 }
 
-func (a *autoProvider) Close() error {
-	if a.current != nil {
-		return a.current.Close()
+// connect returns a provider for the configured mode. It returns a literal nil
+// on failure: a nil *GNOMEProvider in the interface would not compare as nil.
+func (a *autoProvider) connect() (activity.ActivityProvider, error) {
+	if a.activityMode == config.ActivityModeLockOnly {
+		p, err := activity.NewLockOnlyProvider()
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
 	}
-	return nil
+	gnome, gnomeErr := activity.NewGNOMEProvider(a.idleThreshold)
+	if gnomeErr == nil {
+		return gnome, nil
+	}
+	freedesktop, err := activity.NewFreedesktopProvider(a.idleThreshold)
+	if err != nil {
+		return nil, errors.Join(gnomeErr, err)
+	}
+	return freedesktop, nil
+}
+
+func (a *autoProvider) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil {
+		return nil
+	}
+	err := a.current.Close()
+	a.current = nil
+	return err
 }
 
 func setup() (config.Config, config.Paths, *sql.DB, activity.ActivityProvider, error) {
@@ -170,22 +207,17 @@ func runServe() error {
 	}
 	defer cleanup()
 
-	clk := clock.System{}
-	engine := activity.NewEngine(db, provider, clk, cfg.IdleThreshold(), cfg.PollInterval())
+	// The clock carries the configured timezone, so the engine assigns work to
+	// the same calendar days as the web UI.
+	clk := clock.System{Location: cfg.Location()}
 
-	go func() {
-		if err := engine.Run(ctx); err != nil && err != context.Canceled {
-			slog.Error("activity engine stopped", "error", err)
-		}
-	}()
-
+	var copilotFetcher *copilot.Fetcher
 	if cfg.CopilotEnabled() {
 		copilotRepo := copilot.NewRepository(db)
 		copilotProvider := copilot.NewGHCLIProvider(cfg.CopilotGHPath())
-		copilotFetcher := copilot.NewFetcher(copilotRepo, copilotProvider, clk, cfg.CopilotInterval())
+		copilotFetcher = copilot.NewFetcher(copilotRepo, copilotProvider, clk, cfg.CopilotInterval())
 
 		if limit := cfg.CopilotDailyLimit(); limit > 0 {
-			loc := cfg.Location()
 			var notifier copilot.Notifier = copilot.LogNotifier{}
 			if n, err := copilot.NewFreedesktopNotifier(config.AppName); err != nil {
 				slog.Warn("copilot: desktop notifications unavailable, falling back to log", "error", err)
@@ -193,19 +225,13 @@ func runServe() error {
 				notifier = n
 			}
 			state := copilot.NewStateStore(db)
-			alerter := copilot.NewAlerter(copilotRepo, state, notifier, clk, loc, limit, copilotMessageBuilder(cfg))
+			alerter := copilot.NewAlerter(copilotRepo, state, notifier, clk, cfg.Location(), limit, copilotMessageBuilder(cfg))
 			defer alerter.Close()
 			copilotFetcher.WithAlerter(alerter)
 			slog.Info("copilot daily-limit alerts enabled", "limit", limit)
 		} else {
 			slog.Info("copilot daily-limit alerts disabled (limit=0)")
 		}
-
-		go func() {
-			if err := copilotFetcher.Run(ctx); err != nil && err != context.Canceled {
-				slog.Error("copilot fetcher stopped", "error", err)
-			}
-		}()
 		slog.Info("copilot tracking enabled", "interval", cfg.CopilotInterval())
 	} else {
 		slog.Info("copilot tracking disabled")
@@ -216,32 +242,59 @@ func runServe() error {
 		return err
 	}
 
+	// Bind before tracking starts, so a taken port leaves no events behind.
+	listener, err := net.Listen("tcp", server.ListenAddress())
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
-		Addr:         server.ListenAddress(),
 		Handler:      server,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
-	go func() {
+	// Serve returns as soon as the shutdown begins. Wait for the background
+	// work before the deferred calls above close the database: the engine still
+	// writes the final suspend event.
+	var background sync.WaitGroup
+	defer func() {
+		stop()
+		background.Wait()
+	}()
+
+	engine := activity.NewEngine(db, provider, clk, cfg.IdleThreshold(), cfg.PollInterval())
+	background.Go(func() {
+		if err := engine.Run(ctx); err != nil {
+			slog.Error("activity engine stopped", "error", err)
+		}
+	})
+	if copilotFetcher != nil {
+		background.Go(func() {
+			if err := copilotFetcher.Run(ctx); err != nil {
+				slog.Error("copilot fetcher stopped", "error", err)
+			}
+		})
+	}
+	background.Go(func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			slog.Error("http server shutdown failed", "error", err)
 		}
-	}()
+	})
 
 	slog.Info("zeitspur serving", "address", server.ListenAddress())
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
 }
 
 func runStatus() error {
-	_, paths, db, provider, err := setup()
+	cfg, paths, db, provider, err := setup()
 	if err != nil {
 		return err
 	}
@@ -249,7 +302,8 @@ func runStatus() error {
 	defer provider.Close()
 
 	ctx := context.Background()
-	date := time.Now().In(time.Local).Format("2006-01-02")
+	clk := clock.System{Location: cfg.Location()}
+	date := clk.Now().Format("2006-01-02")
 
 	state, err := provider.CurrentState(ctx)
 	if err != nil {
@@ -261,9 +315,10 @@ func runStatus() error {
 	sum, err := tsvc.Day(ctx, date)
 	if err != nil {
 		slog.Error("timeline day failed", "error", err)
+		sum = &timeline.DaySummary{Date: date}
 	}
 
-	br := booking.NewRepository(db)
+	br := booking.NewRepository(db, clk)
 	status, err := br.GetDay(ctx, date)
 	if err != nil {
 		slog.Error("booking status failed", "error", err)
@@ -281,10 +336,11 @@ func runStatus() error {
 }
 
 func runOpen() error {
-	cfg, _, _, _, err := setup()
+	cfg, _, db, _, err := setup()
 	if err != nil {
 		return err
 	}
+	defer db.Close()
 	url := "http://" + cfg.Server.ListenAddress
 	return exec.Command("xdg-open", url).Start()
 }
@@ -301,30 +357,33 @@ func runUninstall() error {
 	return systemd.Uninstall()
 }
 
+// ensureSingleInstance prevents multiple daemons from writing to the same
+// database. The kernel drops the file lock when the process ends, so a PID file
+// left by a crash cannot block the next start, even if its PID was reused.
 func ensureSingleInstance(dbPath string) (func(), error) {
-	// A simple pid file prevents multiple daemons from writing to the same DB.
-	pidFile := dbPath + ".pid"
-	data, err := os.ReadFile(pidFile)
-	if err == nil {
-		var pid int
-		if _, err := fmt.Sscanf(string(data), "%d", &pid); err == nil {
-			if processExists(pid) {
-				return nil, fmt.Errorf("another zeitspur instance is already running (pid %d)", pid)
-			}
-		}
-	}
-	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o644); err != nil {
-		return nil, err
-	}
-	return func() { _ = os.Remove(pidFile) }, nil
-}
-
-func processExists(pid int) bool {
-	p, err := os.FindProcess(pid)
+	f, err := os.OpenFile(dbPath+".pid", os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return false
+		return nil, fmt.Errorf("open pid file: %w", err)
 	}
-	return p.Signal(syscall.Signal(0)) == nil
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		defer f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			pid, _ := io.ReadAll(io.LimitReader(f, 32))
+			return nil, fmt.Errorf("another zeitspur instance is already running (pid %s)", strings.TrimSpace(string(pid)))
+		}
+		return nil, fmt.Errorf("lock pid file: %w", err)
+	}
+	// The PID is only informative; the lock is what counts.
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate pid file: %w", err)
+	}
+	if _, err := fmt.Fprintf(f, "%d", os.Getpid()); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("write pid file: %w", err)
+	}
+	// Keep the file: removing it would let a second process lock a new one.
+	return func() { _ = f.Close() }, nil
 }
 
 // copilotMessageBuilder returns a closure that builds localized notification

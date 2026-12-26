@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,7 @@ func (s *Server) dayData(r *http.Request, date string, full bool) map[string]any
 		sum = &timeline.DaySummary{}
 	}
 
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	status, err := br.GetDay(ctx, date)
 	if err != nil {
 		slog.Error("day status failed", "error", err, "date", date)
@@ -98,63 +99,28 @@ func (s *Server) dayData(r *http.Request, date string, full bool) map[string]any
 	return data
 }
 
-// currentBlock returns an open running block derived from recent activity events.
+// currentBlock returns the start of the open block and its minutes so far. A
+// block that is open since before the given day starts at midnight, like the
+// stored blocks do.
 func (s *Server) currentBlock(ctx context.Context, date string) (*time.Time, int) {
 	loc := s.location()
 	day, err := time.ParseInLocation("2006-01-02", date, loc)
 	if err != nil {
 		return nil, 0
 	}
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT occurred_at, event_type FROM activity_events
-		WHERE occurred_at >= ?
-		ORDER BY occurred_at ASC, id ASC
-	`, day.AddDate(0, 0, -1).UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return nil, 0
-	}
-	defer rows.Close()
-
-	startEvents := map[string]bool{
-		string(activity.EventActive):   true,
-		string(activity.EventUnlocked): true,
-		string(activity.EventResume):   true,
-	}
-	endEvents := map[string]bool{
-		string(activity.EventIdle):    true,
-		string(activity.EventLocked):  true,
-		string(activity.EventSuspend): true,
-	}
-	var blockStart *time.Time
-	for rows.Next() {
-		var ts, typ string
-		if err := rows.Scan(&ts, &typ); err != nil {
-			return nil, 0
-		}
-		t, err := time.Parse(time.RFC3339Nano, ts)
-		if err != nil {
-			continue
-		}
-		if startEvents[typ] {
-			if blockStart == nil {
-				blockStart = &t
-			}
-		}
-		if endEvents[typ] {
-			blockStart = nil
-		}
-	}
-	if err := rows.Err(); err != nil || blockStart == nil {
-		return nil, 0
-	}
-
 	now := s.clk.Now().In(loc)
-	if now.Before(*blockStart) {
-		return blockStart, 0
+	start, err := activity.OpenBlockStart(ctx, s.db, now)
+	if err != nil {
+		slog.Error("open block failed", "error", err)
+		return nil, 0
 	}
-	minutes := int(now.Sub(*blockStart).Minutes())
-	return blockStart, minutes
+	if start == nil {
+		return nil, 0
+	}
+	if start.Before(day) {
+		start = &day
+	}
+	return start, int(now.Sub(*start).Minutes())
 }
 
 type blockView struct {
@@ -252,40 +218,32 @@ func (s *Server) handleDayBlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.db.ExecContext(r.Context(), `
 		INSERT INTO work_blocks (work_date, started_at, ended_at, source, status, note, created_at, updated_at)
 		VALUES (?, ?, ?, 'manual', 'active', ?, ?, ?)
 	`, date, s0.UTC().Format(time.RFC3339Nano), e0.UTC().Format(time.RFC3339Nano), note, now, now)
 	if err != nil {
 		slog.Error("insert manual block failed", "error", err)
+		http.Error(w, "save block failed", http.StatusInternalServerError)
+		return
 	}
 
 	http.Redirect(w, r, "/day/"+date, http.StatusFound)
 }
 
 func (s *Server) handleBlockIgnore(w http.ResponseWriter, r *http.Request) {
-	date := chi.URLParam(r, "date")
-	idStr := chi.URLParam(r, "id")
-	started := r.FormValue("started_at")
-	ended := r.FormValue("ended_at")
-	s.updateBlockStatus(r.Context(), date, idStr, started, ended, "ignored", "active")
-	http.Redirect(w, r, "/day/"+date, http.StatusFound)
+	s.changeBlockStatus(w, r, "active", "ignored")
 }
 
 func (s *Server) handleBlockUnignore(w http.ResponseWriter, r *http.Request) {
-	date := chi.URLParam(r, "date")
-	idStr := chi.URLParam(r, "id")
-	started := r.FormValue("started_at")
-	ended := r.FormValue("ended_at")
-	s.updateBlockStatus(r.Context(), date, idStr, started, ended, "active", "ignored")
-	http.Redirect(w, r, "/day/"+date, http.StatusFound)
+	s.changeBlockStatus(w, r, "ignored", "active")
 }
 
 func (s *Server) handleBlockDelete(w http.ResponseWriter, r *http.Request) {
 	date := chi.URLParam(r, "date")
 	idStr := chi.URLParam(r, "id")
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(r.Context(), `UPDATE work_blocks SET status = 'deleted', updated_at = ? WHERE id = ? AND source = 'manual'`, now, idStr)
 	if err != nil {
 		slog.Error("delete block failed", "error", err)
@@ -305,19 +263,36 @@ func (s *Server) handleBlockDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/day/"+date, http.StatusFound)
 }
 
-func (s *Server) updateBlockStatus(ctx context.Context, date, idStr, started, ended, newStatus, fallbackCurrentStatus string) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx, `UPDATE work_blocks SET status = ?, updated_at = ? WHERE id = ?`, newStatus, now, idStr)
-	if err != nil {
-		slog.Error("update block status failed", "error", err, "id", idStr, "status", newStatus)
+// changeBlockStatus moves the block of the request from one status to another
+// and redirects to the day view.
+func (s *Server) changeBlockStatus(w http.ResponseWriter, r *http.Request, from, to string) {
+	date, id := chi.URLParam(r, "date"), chi.URLParam(r, "id")
+	if err := s.updateBlockStatus(r.Context(), date, id, r.FormValue("started_at"), from, to); err != nil {
+		slog.Error("update block status failed", "error", err, "date", date, "id", id, "status", to)
+		http.Error(w, "update block failed", http.StatusInternalServerError)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		_, err = s.db.ExecContext(ctx, `UPDATE work_blocks SET status = ?, updated_at = ? WHERE work_date = ? AND status = ? AND started_at = ? AND ended_at = ?`, newStatus, now, date, fallbackCurrentStatus, started, ended)
-		if err != nil {
-			slog.Error("fallback update block status failed", "error", err, "date", date, "status", newStatus)
-		}
+	http.Redirect(w, r, "/day/"+date, http.StatusFound)
+}
+
+// updateBlockStatus finds the block by ID, or by its start when the ID is gone.
+// Every poll rebuilds detected blocks with new IDs, and the running block also
+// gets a new end, so only the start still identifies it on an older page.
+func (s *Server) updateBlockStatus(ctx context.Context, date, id, started, from, to string) error {
+	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE work_blocks SET status = ?, updated_at = ? WHERE id = ? AND status = ?`, to, now, id, from)
+	if err != nil {
+		return err
 	}
+	n, err := res.RowsAffected()
+	if err != nil || n > 0 {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE work_blocks SET status = ?, updated_at = ?
+		WHERE work_date = ? AND source = 'detected' AND status = ? AND started_at = ?
+	`, to, now, date, from, started)
+	return err
 }
 
 func (s *Server) handleWeek(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +313,8 @@ func (s *Server) handleWeek(w http.ResponseWriter, r *http.Request) {
 		total += d.WorkedMinutes
 		if d.Booked {
 			booked++
-		} else {
+		} else if d.WorkedMinutes > 0 {
+			// Same rule as the week chart: a day without work is not open.
 			unbooked++
 		}
 	}
@@ -384,14 +360,16 @@ func (s *Server) addTodayViewData(ctx context.Context, data map[string]any, date
 	runningBlockRendered := false
 	var timelineBlocks []timelineBlockView
 	for _, b := range blocks {
+		isRunning := running != nil && sameInstant(b.Start, *running)
+		if isRunning {
+			// An ignored running block counts as handled, so it is not added
+			// again as an extra running block below.
+			runningBlockRendered = true
+		}
 		if b.Status != "active" {
 			continue
 		}
 		activeBlocks++
-		isRunning := running != nil && sameInstant(b.Start, *running)
-		if isRunning {
-			runningBlockRendered = true
-		}
 		// The timeline view-model is only consumed by the full day page; the
 		// htmx status poll (full=false) just needs the block counts above.
 		if !full {
@@ -461,12 +439,13 @@ func (s *Server) addTodayViewData(ctx context.Context, data map[string]any, date
 func (s *Server) weekChart(ctx context.Context, now time.Time) ([]weekChartDayView, int, int, int) {
 	start, end := weekBounds(now)
 	days, err := timeline.NewService(s.db).Range(ctx, start.Format("2006-01-02"), end.Format("2006-01-02"))
+	if err != nil {
+		slog.Error("week chart range failed", "error", err)
+	}
 	byDate := make(map[string]*timeline.DaySummary, len(days))
 	maxMinutes := 1
-	if err == nil {
-		for _, d := range days {
-			byDate[d.Date] = d
-		}
+	for _, d := range days {
+		byDate[d.Date] = d
 	}
 
 	configuredWeekdays := make(map[time.Weekday]bool)
@@ -549,7 +528,7 @@ func weekChartBottomLabel(minutes int) string {
 }
 
 func (s *Server) bookingAside(ctx context.Context, date time.Time, booked bool) map[string]any {
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	bookingDay, err := br.GetBookingDay(ctx)
 	if err != nil {
 		slog.Error("booking day failed", "error", err)
@@ -561,7 +540,7 @@ func (s *Server) bookingAside(ctx context.Context, date time.Time, booked bool) 
 		}
 	}
 	now := s.clk.Now().In(s.location())
-	periodStart, err := closure.NewRepository(s.db).PeriodStart(ctx, *bookingDay)
+	periodStart, err := closure.NewRepository(s.db, s.clk).PeriodStart(ctx, *bookingDay)
 	if err != nil {
 		slog.Error("period start failed", "error", err)
 		periodStart = date
@@ -582,7 +561,7 @@ func (s *Server) bookingAside(ctx context.Context, date time.Time, booked bool) 
 		"PeriodStart":   periodStart,
 		"PeriodEnd":     *bookingDay,
 		"BookingDay":    *bookingDay,
-		"DaysRemaining": int(bookingDay.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())).Hours() / 24),
+		"DaysRemaining": daysUntil(*bookingDay, now),
 		"OpenDays":      openDays,
 		"Booked":        booked,
 	}
@@ -696,12 +675,12 @@ func (s *Server) handleCopilot(w http.ResponseWriter, r *http.Request) {
 	switch period {
 	case "month":
 		start = time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, loc)
-		end = start.AddDate(0, 1, 0).Add(-time.Second)
+		end = start.AddDate(0, 1, 0).Add(-time.Nanosecond)
 		prev = start.AddDate(0, -1, 0)
 		next = start.AddDate(0, 1, 0)
 	default: // week
 		start, _ = weekBounds(date)
-		end = start.AddDate(0, 0, 7).Add(-time.Second)
+		end = start.AddDate(0, 0, 7).Add(-time.Nanosecond)
 		prev = start.AddDate(0, 0, -7)
 		next = start.AddDate(0, 0, 7)
 	}
@@ -713,11 +692,11 @@ func (s *Server) handleCopilot(w http.ResponseWriter, r *http.Request) {
 	// KPI cards are always relative to "now", independent of the selected
 	// period, so the dashboard's headline numbers stay stable while browsing.
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	todayEnd := todayStart.AddDate(0, 0, 1).Add(-time.Second)
+	todayEnd := todayStart.AddDate(0, 0, 1).Add(-time.Nanosecond)
 	yestStart := todayStart.AddDate(0, 0, -1)
-	yestEnd := todayStart.Add(-time.Second)
+	yestEnd := todayStart.Add(-time.Nanosecond)
 	monStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
-	monEnd := monStart.AddDate(0, 1, 0).Add(-time.Second)
+	monEnd := monStart.AddDate(0, 1, 0).Add(-time.Nanosecond)
 
 	todayEntries := consumption(todayStart, todayEnd)
 	yestEntries := consumption(yestStart, yestEnd)
@@ -760,7 +739,7 @@ func (s *Server) handleCopilot(w http.ResponseWriter, r *http.Request) {
 		"PrevDate":           prev.Format("2006-01-02"),
 		"NextDate":           next.Format("2006-01-02"),
 		"IsCurrent":          isCurrentPeriod(now, date, period, start),
-		"NextFetchAt":        s.nextFetchAt(),
+		"NextFetchAt":        s.nextFetchAt(latest, now),
 		"ConsumptionLabel":   periodLabel(period, start, end, s.locale(), s.catalog),
 		"Now":                now,
 		// Hero stats
@@ -1047,19 +1026,30 @@ func periodLabel(period string, start, end time.Time, locale i18n.Locale, catalo
 	}
 }
 
-// nextFetchAt returns when the next hourly copilot fetch is expected, or zero.
-func (s *Server) nextFetchAt() time.Time {
-	interval := s.config().CopilotInterval()
-	if interval <= 0 {
+// nextFetchAt returns when the next copilot fetch is expected, or zero when
+// tracking is off or the expected time has passed (e.g. after a suspend).
+func (s *Server) nextFetchAt(latest *copilot.Snapshot, now time.Time) time.Time {
+	cfg := s.config()
+	if latest == nil || !cfg.CopilotEnabled() {
 		return time.Time{}
 	}
-	now := s.clk.Now()
-	return now.Add(interval)
+	next := latest.FetchedAt.Add(cfg.CopilotInterval()).In(now.Location())
+	if next.Before(now) {
+		return time.Time{}
+	}
+	return next
+}
+
+// daysUntil counts calendar days from now to a date-only value (UTC midnight).
+// It is negative for past dates.
+func daysUntil(date, now time.Time) int {
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	return int(date.Sub(today).Hours() / 24)
 }
 
 func (s *Server) handleBooking(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	bookingDay, err := br.GetBookingDay(ctx)
 	if err != nil {
 		slog.Error("booking day failed", "error", err)
@@ -1082,11 +1072,11 @@ func (s *Server) handleBooking(w http.ResponseWriter, r *http.Request) {
 	if bookingDay != nil {
 		data["BookingDay"] = bookingDay
 		data["Overdue"] = bookingDay.Before(today)
-		data["DaysRemaining"] = int(bookingDay.Sub(today).Hours() / 24)
+		data["DaysRemaining"] = daysUntil(*bookingDay, now)
 		periodEnd = *bookingDay
 	}
 
-	periodStart, err := closure.NewRepository(s.db).PeriodStart(ctx, periodEnd)
+	periodStart, err := closure.NewRepository(s.db, s.clk).PeriodStart(ctx, periodEnd)
 	if err != nil {
 		slog.Error("period start failed", "error", err)
 	}
@@ -1116,7 +1106,7 @@ func (s *Server) handleBooking(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBookingDay(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	action := r.FormValue("action")
 	switch action {
 	case "set":
@@ -1144,14 +1134,23 @@ func (s *Server) handleBookingDay(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBookingBulk(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	booked := r.FormValue("booked") == "true"
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	for _, date := range r.Form["dates"] {
+	dates := r.Form["dates"]
+	for _, date := range dates {
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			http.Error(w, "invalid date", http.StatusBadRequest)
+			return
+		}
+	}
+	for _, date := range dates {
 		if err := br.SetBooked(ctx, date, booked); err != nil {
-			slog.Error("bulk book failed", "error", err)
+			slog.Error("bulk book failed", "error", err, "date", date)
+			http.Error(w, "save booking state failed", http.StatusInternalServerError)
+			return
 		}
 	}
 	http.Redirect(w, r, "/booking", http.StatusFound)
@@ -1161,7 +1160,7 @@ func (s *Server) handleBookingBulk(w http.ResponseWriter, r *http.Request) {
 // and the period's day summaries. On failure it writes the HTTP error and
 // returns ok=false.
 func (s *Server) openPeriod(ctx context.Context, w http.ResponseWriter) (bookingDay, periodStart time.Time, days []*timeline.DaySummary, ok bool) {
-	day, err := booking.NewRepository(s.db).GetBookingDay(ctx)
+	day, err := booking.NewRepository(s.db, s.clk).GetBookingDay(ctx)
 	if err != nil {
 		slog.Error("booking day failed", "error", err)
 		http.Error(w, "failed to load booking day", http.StatusInternalServerError)
@@ -1173,7 +1172,7 @@ func (s *Server) openPeriod(ctx context.Context, w http.ResponseWriter) (booking
 	}
 	bookingDay = *day
 
-	periodStart, err = closure.NewRepository(s.db).PeriodStart(ctx, bookingDay)
+	periodStart, err = closure.NewRepository(s.db, s.clk).PeriodStart(ctx, bookingDay)
 	if err != nil {
 		slog.Error("period start failed", "error", err)
 		http.Error(w, "failed to compute period start", http.StatusInternalServerError)
@@ -1206,7 +1205,9 @@ func (s *Server) handleClosePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.render(w, r, "close_preview", map[string]any{
+	s.renderLayout(w, r, "close_preview", map[string]any{
+		"Title":        "ClosePeriodPreview",
+		"Nav":          "booking",
 		"BookingDay":   bookingDay,
 		"PeriodStart":  periodStart,
 		"PeriodEnd":    bookingDay,
@@ -1221,7 +1222,7 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	confirmed := r.FormValue("confirm") == "true"
 
-	cr := closure.NewRepository(s.db)
+	cr := closure.NewRepository(s.db, s.clk)
 	locked, err := cr.AcquireLock(ctx)
 	if err != nil {
 		slog.Error("acquire closure lock failed", "error", err)
@@ -1275,7 +1276,7 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 
 	// The closure is stored; a failure to clear the Booking Day only leaves a
 	// stale date behind, so log it and continue to the closures list.
-	if err := booking.NewRepository(s.db).ClearBookingDay(ctx); err != nil {
+	if err := booking.NewRepository(s.db, s.clk).ClearBookingDay(ctx); err != nil {
 		slog.Error("clear booking day after closure failed", "error", err)
 	}
 	http.Redirect(w, r, "/closures", http.StatusFound)
@@ -1283,19 +1284,20 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleClosures(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	cr := closure.NewRepository(s.db)
+	cr := closure.NewRepository(s.db, s.clk)
 	closures, err := cr.List(ctx)
 	if err != nil {
 		slog.Error("list closures failed", "error", err)
 	}
 
-	br := booking.NewRepository(s.db)
+	br := booking.NewRepository(s.db, s.clk)
 	type closureView struct {
 		closure.Closure
 		Differs bool
 	}
 	var views []closureView
 	for _, c := range closures {
+		c.ClosedAt = c.ClosedAt.In(s.location())
 		views = append(views, closureView{Closure: c, Differs: closureDiffers(ctx, br, cr, &c)})
 	}
 
@@ -1313,7 +1315,7 @@ func (s *Server) handleClosureDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	cr := closure.NewRepository(s.db)
+	cr := closure.NewRepository(s.db, s.clk)
 	c, err := cr.Get(r.Context(), id)
 	if err != nil {
 		slog.Error("get closure failed", "error", err, "id", id)
@@ -1325,7 +1327,8 @@ func (s *Server) handleClosureDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	differs := closureDiffers(r.Context(), booking.NewRepository(s.db), cr, c)
+	c.ClosedAt = c.ClosedAt.In(s.location())
+	differs := closureDiffers(r.Context(), booking.NewRepository(s.db, s.clk), cr, c)
 
 	s.renderLayout(w, r, "closure_detail", map[string]any{
 		"Title":   "PageClosureDetail",
@@ -1360,13 +1363,19 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 // non-empty it is shown as an error banner and the form keeps the submitted
 // values, so a validation failure on save does not discard the user's edits.
 func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, cfg config.Config, flash, activeTab string, status int) {
+	// Offer the configured timezone even if it is not in the short list, or
+	// saving any other setting would silently reset it.
+	timezones := []string{"UTC", "Europe/Berlin", "Europe/London", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"}
+	if tz := cfg.App.Timezone; tz != "" && tz != "local" && !slices.Contains(timezones, tz) {
+		timezones = append(timezones, tz)
+	}
 	data := map[string]any{
 		"Title":      "PageSettings",
 		"Nav":        "settings",
 		"ActiveTab":  activeTab,
 		"Config":     cfg,
 		"ConfigPath": s.paths.ConfigFile,
-		"Timezones":  []string{"UTC", "Europe/Berlin", "Europe/London", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"},
+		"Timezones":  timezones,
 		"Languages":  []i18n.Locale{i18n.German, i18n.English},
 		"Weekdays":   s.settingsWeekdayOptions(cfg),
 		"Version":    s.version,

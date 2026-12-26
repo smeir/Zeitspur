@@ -409,3 +409,21 @@ func entitledSnap(at time.Time, entitlement, used float64, resetAt time.Time) *S
 		WarningLevel:       WarningNone,
 	}
 }
+
+// TestConsumptionCountsBoundarySeconds stores snapshots in the last and first
+// second of a day. Their deltas must not fall between two ranges.
+func TestConsumptionCountsBoundarySeconds(t *testing.T) {
+	repo := NewRepository(newTestDB(t))
+	day := time.Date(2026, 6, 9, 0, 0, 0, 0, time.UTC)
+	mustStore(t, repo, okSnap(day.Add(-time.Hour), 100))
+	mustStore(t, repo, okSnap(day.Add(500*time.Millisecond), 110))
+	mustStore(t, repo, okSnap(day.AddDate(0, 0, 1).Add(-500*time.Millisecond), 130))
+
+	entries, err := repo.Consumption(context.Background(), day, day.AddDate(0, 0, 1).Add(-time.Nanosecond), time.UTC)
+	if err != nil {
+		t.Fatalf("consumption: %v", err)
+	}
+	if got := TotalConsumed(entries); got != 30 {
+		t.Errorf("consumed = %v, want 30", got)
+	}
+}

@@ -45,6 +45,7 @@ zeitspur/
 │   ├── booking/           day booking state and Booking Day
 │   ├── closure/           booking-period closure and snapshots
 │   ├── config/            TOML configuration
+│   ├── copilot/           GitHub Copilot credit tracking and alerts
 │   ├── database/          SQLite connection and embedded migrations
 │   ├── systemd/           user service installation
 │   ├── timeline/          working-time calculations
@@ -164,7 +165,11 @@ today_weekdays = ["mon", "tue", "wed", "thu", "fri"] # Today view week chart day
 
 `idle_and_lock` tracks pauses from idle time, screen lock, and suspend. `lock_only` ignores idle time and tracks pauses only from screen lock and suspend.
 
-Changes to `listen_address`, `timezone`, and `activity.mode` require a service restart to take full effect.
+Durations need a unit (`30s`, `5m`, `1h`). The service refuses to start with an invalid value and logs the reason.
+
+Changes to `listen_address`, `timezone`, and all `activity` and `copilot` settings require a service restart to take full effect. Only `copilot.display_unit` applies to the web UI immediately.
+
+While the UI listens on a loopback address, it only answers requests for `localhost`, `*.localhost`, or a loopback IP. A reverse proxy in front of it must send one of these as the `Host` header.
 
 ## Data location
 
@@ -190,7 +195,7 @@ If the status shows `unknown`, Zeitspur could not connect to the session D-Bus o
 - The `DBUS_SESSION_BUS_ADDRESS` environment variable is set.
 - `d-feet` or `busctl --user` can see the relevant D-Bus service.
 
-If no supported provider is available, the collector falls back to a mock provider and does not record activity automatically.
+If no supported provider is available, the collector records a `provider_error` event and tries again on every poll. Screen locks are read from logind (`loginctl show-session <id> -p LockedHint`).
 
 ### Service fails to start
 
@@ -203,7 +208,7 @@ Common causes:
 
 - The binary was moved or deleted after installation.
 - The graphical session target was not reached yet.
-- Another `zeitspur serve` process is already running (a PID file protects the database).
+- Another `zeitspur serve` process is already running (a lock on `zeitspur.db.pid` protects the database; the file itself may stay behind and is harmless).
 
 ## Development
 

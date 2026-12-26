@@ -8,10 +8,13 @@ type Clock interface {
 	Now() time.Time
 }
 
-// System returns a Clock backed by the real system time.
-type System struct{}
+// System is a Clock backed by the real system time.
+type System struct {
+	// Location is the timezone of returned times. Nil means time.Local.
+	Location *time.Location
+}
 
-// Now returns the current system time.
+// Now returns the current system time in the configured location.
 //
 // The monotonic clock reading is stripped via Round(0). Go attaches a
 // monotonic reading to every time.Now() result, and time.Time.Sub prefers it
@@ -26,7 +29,13 @@ type System struct{}
 // to fall back to wall-clock semantics, matching the behaviour of Fixed and
 // of every timestamp in this codebase, which is always persisted as an
 // RFC3339Nano string anyway.
-func (System) Now() time.Time { return time.Now().Round(0) }
+func (s System) Now() time.Time {
+	now := time.Now().Round(0)
+	if s.Location != nil {
+		return now.In(s.Location)
+	}
+	return now
+}
 
 // Fixed returns a Clock that always returns the configured time.
 type Fixed struct {

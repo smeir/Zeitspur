@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -71,8 +72,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 
 	for _, m := range migrations {
 		var applied int
-		if err := db.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = ?`, m.Version).Scan(&applied); err == nil {
+		err := db.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = ?`, m.Version).Scan(&applied)
+		if err == nil {
 			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check migration %d: %w", m.Version, err)
 		}
 
 		tx, err := db.BeginTx(ctx, nil)

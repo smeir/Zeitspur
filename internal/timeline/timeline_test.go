@@ -190,3 +190,18 @@ func TestService_SingleBlockHasZeroPause(t *testing.T) {
 		t.Fatalf("expected 0 pause minutes for single block, got %d", sum.PauseMinutes)
 	}
 }
+
+func TestService_RangeOmitsDaysWithOnlyDeletedBlocks(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	start := time.Date(2026, 6, 13, 9, 0, 0, 0, time.UTC)
+	insertBlock(t, db, "2026-06-13", start, start.Add(time.Hour), "manual", "deleted")
+	days, err := NewService(db).Range(context.Background(), "2026-06-13", "2026-06-13")
+	if err != nil {
+		t.Fatalf("range: %v", err)
+	}
+	if len(days) != 0 {
+		t.Errorf("got %d days, want none", len(days))
+	}
+}

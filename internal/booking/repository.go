@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/smeir/zeitspur/internal/clock"
 )
 
 // DayStatus represents the booking state of a single calendar day.
@@ -18,15 +20,17 @@ type DayStatus struct {
 
 // Repository provides persistence for booking state.
 type Repository struct {
-	db *sql.DB
+	db  *sql.DB
+	clk clock.Clock
 }
 
 // NewRepository creates a booking repository.
-func NewRepository(db *sql.DB) *Repository {
-	return &Repository{db: db}
+func NewRepository(db *sql.DB, clk clock.Clock) *Repository {
+	return &Repository{db: db, clk: clk}
 }
 
-// GetDay returns the booking status for a day, creating a default row if missing.
+// GetDay returns the booking status for a day, or an unbooked default if none
+// is stored.
 func (r *Repository) GetDay(ctx context.Context, date string) (*DayStatus, error) {
 	row := r.db.QueryRowContext(ctx, `
 		SELECT work_date, booked, booked_at, updated_at
@@ -50,7 +54,7 @@ func (r *Repository) GetDay(ctx context.Context, date string) (*DayStatus, error
 
 // SetBooked sets the booked flag for a day.
 func (r *Repository) SetBooked(ctx context.Context, date string, booked bool) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := r.clk.Now().UTC().Format(time.RFC3339Nano)
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO day_status (work_date, booked, booked_at, updated_at)
 		VALUES (?, ?, ?, ?)
@@ -85,7 +89,7 @@ func (r *Repository) GetBookingDay(ctx context.Context) (*time.Time, error) {
 // SetBookingDay sets the Booking Day.
 func (r *Repository) SetBookingDay(ctx context.Context, day time.Time) error {
 	dateStr := day.Format("2006-01-02")
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := r.clk.Now().UTC().Format(time.RFC3339Nano)
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO booking_settings (id, current_booking_day, updated_at)
 		VALUES (1, ?, ?)
@@ -98,7 +102,7 @@ func (r *Repository) SetBookingDay(ctx context.Context, day time.Time) error {
 
 // ClearBookingDay removes the Booking Day.
 func (r *Repository) ClearBookingDay(ctx context.Context) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := r.clk.Now().UTC().Format(time.RFC3339Nano)
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO booking_settings (id, current_booking_day, updated_at)
 		VALUES (1, NULL, ?)

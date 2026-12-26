@@ -89,7 +89,7 @@ func (s *Service) summarize(ctx context.Context, start, end string) ([]*DaySumma
 	blockRows, err := s.db.QueryContext(ctx, `
 		SELECT work_date, started_at, ended_at, status
 		FROM work_blocks
-		WHERE work_date >= ? AND work_date <= ?
+		WHERE work_date >= ? AND work_date <= ? AND status != 'deleted'
 		ORDER BY work_date ASC, started_at ASC
 	`, start, end)
 	if err != nil {
@@ -110,7 +110,7 @@ func (s *Service) summarize(ctx context.Context, start, end string) ([]*DaySumma
 			}
 			statusByDate[date] = &DaySummary{Date: date, DateObj: dateObj}
 		}
-		if status == "deleted" || status == "ignored" {
+		if status == "ignored" {
 			continue
 		}
 		var iv interval
@@ -171,50 +171,4 @@ func mergeIntervals(intervals []interval) []interval {
 		merged = append(merged, iv)
 	}
 	return merged
-}
-
-// MinutesBetween sums active work-block minutes between two timestamps.
-func (s *Service) MinutesBetween(ctx context.Context, start, end time.Time) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT started_at, ended_at FROM work_blocks
-		WHERE status = 'active' AND started_at < ? AND ended_at > ?
-	`, end.UTC().Format(time.RFC3339Nano), start.UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
-	var total time.Duration
-	for rows.Next() {
-		var startStr, endStr string
-		if err := rows.Scan(&startStr, &endStr); err != nil {
-			return 0, err
-		}
-		s0, err := time.Parse(time.RFC3339Nano, startStr)
-		if err != nil {
-			return 0, fmt.Errorf("parse started_at %q: %w", startStr, err)
-		}
-		e0, err := time.Parse(time.RFC3339Nano, endStr)
-		if err != nil {
-			return 0, fmt.Errorf("parse ended_at %q: %w", endStr, err)
-		}
-		if s0.Before(start) {
-			s0 = start
-		}
-		if e0.After(end) {
-			e0 = end
-		}
-		if d := e0.Sub(s0); d > 0 {
-			total += d
-		}
-	}
-	return int(total.Minutes()), rows.Err()
-}
-
-// NullTimeToString returns an empty string for a NULL time.
-func NullTimeToString(t sql.NullTime) string {
-	if t.Valid {
-		return t.Time.Format("15:04")
-	}
-	return ""
 }

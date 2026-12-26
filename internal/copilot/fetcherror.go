@@ -141,7 +141,7 @@ func classifyGHError(runErr error, stderr string) *FetchError {
 	fe := &FetchError{Kind: ErrorKindUnknown, Detail: cleanDetail(stderr)}
 
 	switch {
-	case errors.Is(runErr, exec.ErrNotFound), errors.Is(runErr, fs.ErrNotExist):
+	case errors.Is(runErr, exec.ErrNotFound), errors.Is(runErr, fs.ErrNotExist), errors.Is(runErr, fs.ErrPermission):
 		fe.Kind = ErrorKindGHMissing
 		if fe.Detail == "" && runErr != nil {
 			fe.Detail = runErr.Error()

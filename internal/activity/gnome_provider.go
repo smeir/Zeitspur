@@ -56,7 +56,7 @@ func (g *GNOMEProvider) CurrentState(ctx context.Context) (ActivityState, error)
 		return ActivityUnknown, errors.New("dbus connection not available")
 	}
 
-	// Check screen lock via org.gnome.ScreenSaver or org.freedesktop.ScreenSaver.
+	// Check the screen lock via logind.
 	locked, err := g.isLocked(ctx)
 	if err == nil && locked {
 		return ActivityLocked, nil

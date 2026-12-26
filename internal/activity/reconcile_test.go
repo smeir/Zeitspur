@@ -186,3 +186,56 @@ func TestReconciler_IgnoredOpenBlockExtendsWithActiveTick(t *testing.T) {
 		t.Fatalf("expected ignored block to extend to %v, got %v", nextTick, ignoredEnd)
 	}
 }
+
+// TestReconciler_BlockOpenBeforeWindow covers uninterrupted activity over
+// several days, which lock_only mode reports when the screen is never locked.
+func TestReconciler_BlockOpenBeforeWindow(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	day := time.Date(2026, 6, 13, 0, 0, 0, 0, time.UTC)
+	insertEvent(t, db, day.AddDate(0, 0, -3), EventActive)
+
+	rec := NewReconciler(db, clock.NewFixed(day.Add(10*time.Hour)))
+	if err := rec.RebuildDay(context.Background(), time.UTC, day); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	var started, ended string
+	if err := db.QueryRow(`SELECT started_at, ended_at FROM work_blocks WHERE work_date = '2026-06-13'`).Scan(&started, &ended); err != nil {
+		t.Fatalf("query block: %v", err)
+	}
+	if started != "2026-06-13T00:00:00Z" || ended != "2026-06-13T10:00:00Z" {
+		t.Errorf("block = %s - %s, want midnight to 10:00", started, ended)
+	}
+}
+
+// TestReconciler_IgnoredOpenBlockCoversClosingInterval ensures the time between
+// the last active tick and the event that ends an ignored block stays ignored.
+func TestReconciler_IgnoredOpenBlockCoversClosingInterval(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	day := time.Date(2026, 6, 13, 0, 0, 0, 0, time.UTC)
+	lastTick := day.Add(10 * time.Hour)
+	insertEvent(t, db, day.Add(8*time.Hour), EventActive)
+	ctx := context.Background()
+	if err := NewReconciler(db, clock.NewFixed(lastTick)).RebuildDay(ctx, time.UTC, day); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE work_blocks SET status = 'ignored'`); err != nil {
+		t.Fatalf("ignore block: %v", err)
+	}
+
+	lockedAt := lastTick.Add(time.Minute)
+	insertEvent(t, db, lockedAt, EventLocked)
+	if err := NewReconciler(db, clock.NewFixed(lockedAt)).RebuildDay(ctx, time.UTC, day); err != nil {
+		t.Fatalf("rebuild after lock: %v", err)
+	}
+	var active int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM work_blocks WHERE status = 'active'`).Scan(&active); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if active != 0 {
+		t.Errorf("got %d active leftovers of an ignored block", active)
+	}
+}

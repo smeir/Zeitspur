@@ -98,6 +98,9 @@ func TestEngine_IdleEventTimestamp(t *testing.T) {
 	eng.Process(ctx)
 
 	clk.Set(start.Add(2 * time.Minute))
+	eng.Process(ctx)
+
+	clk.Set(start.Add(5 * time.Minute))
 	mock.SetState(ActivityIdle)
 	eng.Process(ctx)
 
@@ -107,7 +110,7 @@ func TestEngine_IdleEventTimestamp(t *testing.T) {
 		t.Fatalf("expected idle event, got %v", err)
 	}
 
-	expected := start.Add(-1 * time.Minute).Format(time.RFC3339Nano)
+	expected := start.Add(2 * time.Minute).Format(time.RFC3339Nano)
 	if ts != expected {
 		t.Errorf("expected idle at %v, got %v", expected, ts)
 	}
@@ -267,7 +270,11 @@ func TestEngine_HandleSuspendSignal(t *testing.T) {
 
 	eng := NewEngine(db, mock, clk, 10*time.Minute, time.Minute)
 	ctx := context.Background()
-	eng.Process(ctx) // records "active" at unlockedAt, lastActiveAt = unlockedAt
+	eng.Process(ctx) // records "active" at unlockedAt
+	for clk.Now().Before(suspendAt.Add(-time.Minute)) {
+		clk.Advance(time.Minute)
+		eng.Process(ctx)
+	}
 
 	// PrepareForSleep(true) arrives immediately when the lid is closed, long
 	// before the polling gap heuristic (idleThreshold + 2*pollInterval =
@@ -394,5 +401,144 @@ func waitForEventCount(t *testing.T, db *sql.DB, n int) {
 			t.Fatalf("timed out waiting for %d events, got %v", n, eventTypes(t, db))
 		case <-time.After(5 * time.Millisecond):
 		}
+	}
+}
+
+// eventTime returns the occurred_at value of the only event of the given type.
+func eventTime(t *testing.T, db *sql.DB, eventType EventType) time.Time {
+	t.Helper()
+	var ts string
+	if err := db.QueryRow(`SELECT occurred_at FROM activity_events WHERE event_type = ?`, string(eventType)).Scan(&ts); err != nil {
+		t.Fatalf("query %s event: %v", eventType, err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		t.Fatalf("parse %s event time: %v", eventType, err)
+	}
+	return parsed
+}
+
+// TestEngine_IdleBeforeActiveStartClosesBlock covers a user who leaves right
+// after a service start: the last input predates the active event. The idle
+// event must not be sorted before it, or the block would stay open.
+func TestEngine_IdleBeforeActiveStartClosesBlock(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	start := time.Date(2026, 6, 13, 8, 0, 0, 0, time.UTC)
+	mock := NewMockProvider(ActivityActive)
+	clk := clock.NewFixed(start)
+	eng := NewEngine(db, mock, clk, 3*time.Minute, 5*time.Second)
+	ctx := context.Background()
+	if err := eng.Process(ctx); err != nil {
+		t.Fatalf("process active: %v", err)
+	}
+
+	clk.Set(start.Add(2 * time.Minute))
+	mock.SetState(ActivityIdle)
+	if err := eng.Process(ctx); err != nil {
+		t.Fatalf("process idle: %v", err)
+	}
+	if got := eventTime(t, db, EventIdle); !got.Equal(start) {
+		t.Errorf("idle at %v, want it clamped to the active start %v", got, start)
+	}
+
+	clk.Set(start.Add(5 * time.Hour))
+	mock.SetState(ActivityActive)
+	if err := eng.Process(ctx); err != nil {
+		t.Fatalf("process active again: %v", err)
+	}
+	var blocks int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM work_blocks`).Scan(&blocks); err != nil {
+		t.Fatalf("count blocks: %v", err)
+	}
+	if blocks != 0 {
+		t.Errorf("idle hours were recorded as work (%d blocks)", blocks)
+	}
+}
+
+// TestEngine_LateSuspendSignalIsBackdated covers a PrepareForSleep(true) signal
+// that is only processed after the machine woke up again.
+func TestEngine_LateSuspendSignalIsBackdated(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	evening := time.Date(2026, 7, 2, 18, 0, 0, 0, time.UTC)
+	clk := clock.NewFixed(evening)
+	eng := NewEngine(db, NewMockProvider(ActivityActive), clk, 10*time.Minute, time.Minute)
+	ctx := context.Background()
+	if err := eng.Process(ctx); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+
+	clk.Set(evening.Add(14 * time.Hour))
+	eng.handleSuspendSignal(ctx)
+	if got := eventTime(t, db, EventSuspend); !got.Equal(evening) {
+		t.Errorf("suspend at %v, want last active time %v", got, evening)
+	}
+}
+
+// TestEngine_RestoreStateSkipsProviderErrors covers a crash after a provider
+// failure: the open block before the error must still be closed on restart.
+func TestEngine_RestoreStateSkipsProviderErrors(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	start := time.Date(2026, 6, 13, 8, 0, 0, 0, time.UTC)
+	insertEvent(t, db, start, EventActive)
+	insertEvent(t, db, start.Add(time.Minute), EventProviderError)
+
+	clk := clock.NewFixed(start.Add(6 * time.Hour))
+	eng := NewEngine(db, NewMockProvider(ActivityActive), clk, 3*time.Minute, 5*time.Second)
+	if err := eng.Process(context.Background()); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if got := eventTime(t, db, EventSuspend); !got.Equal(start) {
+		t.Errorf("suspend at %v, want %v", got, start)
+	}
+}
+
+// TestEngine_RestoredGapUsesClockTimezone ensures timestamps restored from the
+// database (UTC) are assigned to the calendar day of the engine's timezone.
+func TestEngine_RestoredGapUsesClockTimezone(t *testing.T) {
+	db := newTestDB(t)
+	defer db.Close()
+
+	loc := time.FixedZone("UTC-5", -5*60*60)
+	// 20:00 local on June 12 is already June 13 in UTC.
+	start := time.Date(2026, 6, 12, 20, 0, 0, 0, loc)
+	insertEvent(t, db, start.UTC(), EventActive)
+	ts := func(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+	if _, err := db.Exec(`
+		INSERT INTO work_blocks (work_date, started_at, ended_at, source, status, created_at, updated_at)
+		VALUES ('2026-06-12', ?, ?, 'detected', 'active', ?, ?)
+	`, ts(start), ts(start.Add(time.Hour)), ts(start), ts(start)); err != nil {
+		t.Fatalf("insert block: %v", err)
+	}
+
+	clk := clock.NewFixed(start.Add(38 * time.Hour)) // June 14, 10:00 local
+	eng := NewEngine(db, NewMockProvider(ActivityLocked), clk, 3*time.Minute, 5*time.Second)
+	if err := eng.Process(context.Background()); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT work_date FROM work_blocks`)
+	if err != nil {
+		t.Fatalf("query blocks: %v", err)
+	}
+	defer rows.Close()
+	var dates []string
+	for rows.Next() {
+		var date string
+		if err := rows.Scan(&date); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		dates = append(dates, date)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if len(dates) != 1 || dates[0] != "2026-06-12" {
+		t.Errorf("work dates = %v, want [2026-06-12]", dates)
 	}
 }
